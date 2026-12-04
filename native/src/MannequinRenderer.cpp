@@ -12760,6 +12760,11 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         XMFLOAT3 t{};               // translation, game units, character scale applied
         XMFLOAT4 q{ 0, 0, 0, 1 };   // rotation, x y z w (Havok's order and DirectXMath's)
     };
+    // A track's skeleton bone (TrackBonesOf): whether the skeleton's reference pose holds it away from its parent.
+    struct ClipTrackBone
+    {
+        bool heldOff = false;
+    };
     // One clip baked into our memory.
     struct ClipTake
     {
@@ -12778,6 +12783,9 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         float                     speed       = 1.0f;
         float                     engineTime  = 0.0f;   // the engine's own time for the clip at the last check
         std::vector<std::int32_t> nodeTrack;            // per rig node, the track driving its local; -1 = its live offset
+        // Per track, its skeleton bone (null when the skeleton was not read); shared, as the frames are.
+        std::shared_ptr<const std::vector<ClipTrackBone>> bones;
+        int                                               unkeyed = 0;   // tracks MC::ReleasesUnkeyed gave up (the log)
 
         void SetWindow(const MC::Window& w)
         {
@@ -16090,6 +16098,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         std::string                        project;          // the behavior project (the skeleton the frames fit)
         bool                               female = false;
         std::vector<const RE::NiAVObject*> trackNode;   // per track, the node it drives (null: none)
+        // The skeleton and binding the tracks were mapped through (MapClipTracks): the bake reads its bone table and
+        // reference pose from them (TrackBonesOf, BakeClipTake).
+        const RE::hkaSkeleton*             skel    = nullptr;
+        const RE::hkaAnimationBinding*     binding = nullptr;
         int                                flattened = 0, misnamed = 0, unmapped = 0;
         int                                animBones = 0, boneNodes = 0;   // the engine's bone list, as read
         int                                flatNodes = 0;                  // tracks driving a flattened tree's node
@@ -16170,6 +16182,8 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     {
         out.animBones = graph->numAnimBones;
         out.boneNodes = static_cast<int>(graph->boneNodes.size());
+        out.skel      = skel;
+        out.binding   = binding;
         const std::int32_t nb = (std::min)(static_cast<std::int32_t>(graph->boneNodes.size()),
                                            static_cast<std::int32_t>(skel->bones.size()));
         const auto& trackToBone = binding->transformTrackToBoneIndices;
@@ -16946,6 +16960,47 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                          std::chrono::duration<float>(wait(ClipRng())));
     }
 
+    // Whether take t keys nothing on track k: the identity on every baked frame (MC::IsIdentityLocal).
+    static bool TrackKeysNothing(const ClipTake& t, std::int32_t k)
+    {
+        if (!t.frames || k < 0 || k >= t.tracks || t.frameCount < 1 ||
+            t.frames->size() != static_cast<std::size_t>(t.frameCount) * static_cast<std::size_t>(t.tracks)) {
+            return false;
+        }
+        for (int f = 0; f < t.frameCount; ++f) {
+            const ClipFrameTrack& x = t.At(f, k);
+            if (!MC::IsIdentityLocal(x.t.x, x.t.y, x.t.z, x.q.x, x.q.y, x.q.z, x.q.w)) return false;
+        }
+        return true;
+    }
+
+    // Per track of pick, its skeleton bone: the one the binding maps it to (the track's own index with no list). Null
+    // without a skeleton. Inside the picking pass (pick's pointers).
+    static std::shared_ptr<const std::vector<ClipTrackBone>> TrackBonesOf(const ClipPick& pick)
+    {
+        const RE::hkaSkeleton* skel = pick.skel;
+        if (!skel || pick.nt <= 0) return nullptr;
+        const auto  nb  = static_cast<std::int32_t>(skel->bones.size());
+        const auto  nr  = static_cast<std::int32_t>(skel->referencePose.size());
+        const auto* map = pick.binding && !pick.binding->transformTrackToBoneIndices.empty()
+                              ? &pick.binding->transformTrackToBoneIndices
+                              : nullptr;
+        const auto boneOf = [&](std::int32_t k) -> std::int32_t { return map ? (*map)[k] : k; };
+        auto       out    = std::make_shared<std::vector<ClipTrackBone>>(static_cast<std::size_t>(pick.nt));
+        for (std::int32_t k = 0; k < pick.nt; ++k) {
+            const std::int32_t b = boneOf(k);
+            if (b < 0 || b >= nb) continue;
+            auto& e = (*out)[static_cast<std::size_t>(k)];
+            if (b < nr) {
+                alignas(16) float tr[4], q[4];
+                _mm_store_ps(tr, skel->referencePose[b].translation.quad);
+                _mm_store_ps(q, skel->referencePose[b].rotation.vec.quad);
+                e.heldOff = !MC::IsIdentityLocal(tr[0], tr[1], tr[2], q[0], q[1], q[2], q[3]);
+            }
+        }
+        return out;
+    }
+
     // Bakes pick into t: the window MC::ChooseWindow gives it from s0 (cropped
     // seconds), sampled into our memory, and its tracks mapped onto the rig
     // (rigOf: rig index by object). False (why) when the clip changed or
@@ -16989,7 +17044,19 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                     ClipTrackFrom(s_clipQs[static_cast<std::size_t>(k)], pick.charScale);
             }
         }
-        t.frames     = std::move(frames);
+        t.frames = std::move(frames);
+        // A track the clip keys nothing on samples as the identity: on a bone its skeleton holds off its parent it
+        // would put the bone on the parent (a body one hip height low), so it drives nothing (MC::ReleasesUnkeyed).
+        t.bones   = TrackBonesOf(pick);
+        t.unkeyed = 0;
+        for (std::size_t r = 1; t.bones && r < t.nodeTrack.size(); ++r) {
+            const std::int32_t k = t.nodeTrack[r];
+            if (k < 0 || static_cast<std::size_t>(k) >= t.bones->size()) continue;
+            if (MC::ReleasesUnkeyed(TrackKeysNothing(t, k), !(*t.bones)[static_cast<std::size_t>(k)].heldOff)) {
+                t.nodeTrack[r] = -1;
+                ++t.unkeyed;
+            }
+        }
         t.speed      = t.mode == MC::ClipMode::kHeld ? 0.0f : pick.speed;
         t.animKey    = reinterpret_cast<std::uintptr_t>(pick.anim);
         t.engineTime = pick.engineTime;
@@ -19245,9 +19312,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         }
         const auto driven = std::count_if(t.nodeTrack.begin(), t.nodeTrack.end(), [](std::int32_t k) { return k >= 0; });
         SKSE::log::info("MannequinRenderer/live: {:08X} plays '{}': {} of its {} tracks drive their 3D ({} not in "
-                        "their skeleton, {} misnamed, {} flattened), {:.2f} s in {} frames",
-                        actor->GetFormID(), path, driven, p.nt, p.unmapped, p.misnamed, p.flattened, t.windowSec,
-                        t.frameCount);
+                        "their skeleton, {} misnamed, {} flattened, {} keying nothing on a bone held off its parent), "
+                        "{:.2f} s in {} frames",
+                        actor->GetFormID(), path, driven, p.nt, p.unmapped, p.misnamed, p.flattened, t.unkeyed,
+                        t.windowSec, t.frameCount);
         cp.takes.push_back(std::move(t));
         return static_cast<int>(cp.takes.size()) - 1;
     }

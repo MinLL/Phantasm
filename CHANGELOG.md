@@ -76,6 +76,19 @@ For mod authors:
 - The log's physics lines count the SMP bones kept out of the body. The rules are
   `native/src/core/MannequinCollisionCore.h`.
 
+## Unreleased
+
+For players:
+
+- An animation that keys nothing for a bone its skeleton holds away from its parent no longer drops that bone onto
+  its parent. Two clips of a widely used animation framework leave NPC COM so: the actor was drawn
+  a hip height too low, their legs under the floor.
+
+For mod authors:
+
+- The line for an animation file a view plays (`MannequinRenderer/live: ... plays`) counts its tracks that key nothing
+  on a bone held off its parent.
+
 ## 1.3.0 - 2026-11-17
 
 For players:
