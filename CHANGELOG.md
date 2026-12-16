@@ -7,6 +7,15 @@ them on `pluginVersion >= 10100`, which 1.2.0 passes. 1.3.1 and 1.3.2 were only 
 `docs/API.md` gives their rows as added in 1.3.1 and 1.3.2, gated on `10301` and `10302`, which 1.3.3 passes. A client
 tells versions apart by `Interface1::pluginVersion` (MAJOR*10000 + MINOR*100 + PATCH).
 
+## 1.3.4 - 2026-12-16
+
+For players:
+
+- A live view kept open during play (a HUD portrait, for one) no longer stops the game's menus from opening. While
+  one drew, the Tween, Wait, Inventory, Magic, Map and Skills keys did nothing; only Esc and the journal worked. The
+  carrier menu a live view draws from told the game a menu with a cursor was open; it now does so only while a
+  Magelight page holds UI mode, where the cursor needs it.
+
 ## 1.3.3 - 2026-12-16
 
 For players:

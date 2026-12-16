@@ -11805,7 +11805,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         return LVL::GoneReason(actor != nullptr, actor && actor->IsDead());
     }
 
-    // Set once both carrier menus are registered (RegisterCarriers, kDataLoaded); read on the game thread.
+    // Set once the carrier menus are registered (RegisterCarriers, kDataLoaded); read on the game thread.
     static std::atomic<bool> s_carriersRegistered{ false };
 
     // Registered at kDataLoaded, where menu mods register, never during play: UI::Register is an unlocked insert
@@ -11819,10 +11819,11 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             return;
         }
         ui->Register(ActorCarrierMenu::MENU_NAME, ActorCarrierMenu::Create);
+        ui->Register(ActorCarrierUiMenu::MENU_NAME, ActorCarrierUiMenu::Create);
         ui->Register(ItemCarrierMenu::MENU_NAME, ItemCarrierMenu::Create);
         s_carriersRegistered.store(true, std::memory_order_release);
-        SKSE::log::info("Phantasm: carrier menus '{}' and '{}' registered", ActorCarrierMenu::MENU_NAME,
-                        ItemCarrierMenu::MENU_NAME);
+        SKSE::log::info("Phantasm: carrier menus '{}', '{}' and '{}' registered", ActorCarrierMenu::MENU_NAME,
+                        ActorCarrierUiMenu::MENU_NAME, ItemCarrierMenu::MENU_NAME);
     }
 
     // The drawn head of the collect in progress (the view's actor's or a scene extra's), or a creature's own head or
@@ -12006,6 +12007,19 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         }
         if (auto* q = RE::UIMessageQueue::GetSingleton()) {
             q->AddMessage(Carrier::MENU_NAME, RE::UI_MESSAGE_TYPE::kShow, nullptr);
+        }
+    }
+
+    // Shows the actor carrier for the current UI mode and hides the other (Carriers.h: the one for play must not
+    // carry kDontHideCursorWhenTopmost). A hide of a closed carrier does nothing.
+    static void EnsureActorCarrierShown()
+    {
+        const bool uiMode = MagelightUIModeActive();
+        if (uiMode) EnsureCarrierShown<ActorCarrierUiMenu>();
+        else EnsureCarrierShown<ActorCarrierMenu>();
+        if (auto* q = RE::UIMessageQueue::GetSingleton()) {
+            q->AddMessage(uiMode ? ActorCarrierMenu::MENU_NAME : ActorCarrierUiMenu::MENU_NAME,
+                          RE::UI_MESSAGE_TYPE::kHide, nullptr);
         }
     }
 
@@ -13668,7 +13682,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
 
     // An open actor view's own state: the API view it draws for (its image's view and seq; 0 for a portrait shot),
     // its actor, image and display hints, its scene and props, its equip mailbox, its start generation and its trace.
-    // Several draw at once (ActorCarrierMenu::PostDisplay), a shot's beside the clients'. Made by the first call that
+    // Several draw at once (the actor carriers' PostDisplay), a shot's beside the clients'. Made by the first call that
     // names the view (a hint is applied before the start), gone at its LiveEnd. Under LiveLock.
     struct ActorView
     {
@@ -22437,7 +22451,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             WatchEquips(actorFormId);   // equips from now on reach TendActorLive
             s_keptOrder.Touch(it->first);
             EnsureActorLiveEquipSink();
-            EnsureCarrierShown<ActorCarrierMenu>();
+            EnsureActorCarrierShown();
             SKSE::log::info("MannequinRenderer/live: {:08X} cannot be captured ({}) - the view shows their last look "
                             "({} pieces)", actorFormId, why, lv.geometry.size());
             return true;
@@ -22462,7 +22476,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                     lv.active       = true;  // card-only until a collect lands
                     lv.startPending = true;
                     EnsureActorLiveEquipSink();
-                    EnsureCarrierShown<ActorCarrierMenu>();
+                    EnsureActorCarrierShown();
                     SKSE::log::info(
                         "MannequinRenderer/live: {:08X} 3D not ready "
                         "(mid-rebuild?) — holding the stage and retrying",
@@ -22536,7 +22550,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         if (startNoVbIb > 0) lv.ArmFollowUp(std::chrono::steady_clock::now(), true);
         WarmSmpFiles(actor, lv);
         EnsureActorLiveEquipSink();
-        EnsureCarrierShown<ActorCarrierMenu>();
+        EnsureActorCarrierShown();
         // imageUrl exists only once the offscreen is built, so
         // DrawActorLiveFrame sends the ok status after the first frame.
         ActorImg().statusPending = true;
@@ -23245,6 +23259,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         lv.fid = 0;
         WatchEquips(0);
         QueueCarrierHideIfIdle<ActorCarrierMenu>(AnyActorViewActive);
+        QueueCarrierHideIfIdle<ActorCarrierUiMenu>(AnyActorViewActive);
         // The views' targets and the shadow maps are released together once no view runs.
         if (!AnyActorViewActive() && !AnyItemViewActive()) ArmLiveIdleRelease();
         SKSE::log::info("MannequinRenderer/live: ended");
@@ -23500,6 +23515,19 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     // frame included, once the frame has captured it. A carrier shown with no view closes itself. The engine's render
     // phase on the main thread: a post from here (a carrier hide, a status event) goes through PresentHandoff, as one
     // from Magelight's Present does; the draw catches its own faults, so the scope always unwinds.
+    // One timing record and first-frame line per view kind (the tag), shared by the carriers that draw it: the two
+    // actor carriers instantiate DrawCarrierFrame separately. Render phase only.
+    struct CarrierDrawLog
+    {
+        LiveDrawAcc acc;
+        bool        firstLogged = false;
+    };
+    static CarrierDrawLog& CarrierDrawLogFor(const char* tag)
+    {
+        static std::unordered_map<std::string, CarrierDrawLog> s_logs;
+        return s_logs[tag];
+    }
+
     template <class Carrier, class Draw, class OnFault>
     static void DrawCarrierFrame(bool viewActive, const char* tag, Draw draw, OnFault onFault,
                                  std::uint32_t view = 0, RE::FormID fid = 0)
@@ -23515,16 +23543,15 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         ID3D11DeviceContext* context = nullptr;
         if (!EngineD3D(device, context)) return;
         LiveD3DStateBackup saved(context);
-        static LiveDrawAcc s_acc;
         DrawTimingCore::Timer timer{ { view, fid } };
         if (!RunGuarded([&]() { draw(device, context, saved, timer); })) {
             SKSE::log::error("{}: frame faulted — live view disabled", tag);
             onFault();
             return;
         }
-        static std::atomic<bool> s_logged{ false };
-        if (!s_logged.exchange(true)) SKSE::log::info("{}: first frame drawn", tag);
-        s_acc.Note(tag, timer);
+        auto& log = CarrierDrawLogFor(tag);
+        if (!std::exchange(log.firstLogged, true)) SKSE::log::info("{}: first frame drawn", tag);
+        log.acc.Note(tag, timer);
     }
 
     // The actor view runs for as long as a client holds it, in play as in a menu: the client ends it before it
@@ -23608,7 +23635,17 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         }
     }
 
-    void ActorCarrierMenu::PostDisplay()
+    // When a carrier switch was posted (SteadyMs; a large negative once it ran), so the wrong carrier does not post one
+    // every frame; one more may follow before the queued show lands, which changes nothing. A switch that never ran is
+    // posted again after a second.
+    static std::atomic<double> s_actorCarrierSwitchMs{ -1e18 };
+    static std::uint32_t     s_actorLastServed = 0;   // the turn order across both actor carriers, under LiveLock
+
+    // Both actor carriers' PostDisplay. The carrier for the other UI mode draws nothing: it posts the switch
+    // (EnsureActorCarrierShown, which hides it), and the views keep their last picture for the frame or two until the
+    // right one opens. The turn order is shared, so a switch does not restart it.
+    template <class Carrier>
+    static void ActorCarrierPostDisplay()
     {
         LiveLock lock(std::try_to_lock);   // before the view's state is read: a task may be ending it
         if (!lock.Owns()) {
@@ -23617,12 +23654,26 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         }
         const auto drawing = ActiveNewestFirst(s_actorViews);
         if (drawing.empty()) {
-            DrawCarrierFrame<ActorCarrierMenu>(false, "MannequinRenderer/live", DrawActorLiveFrame, []() {});
+            DrawCarrierFrame<Carrier>(false, "MannequinRenderer/live", DrawActorLiveFrame, []() {});
             return;
         }
-        static std::uint32_t s_lastServed = 0;
-        DrawCarrierTurns<ActorCarrierMenu, ActorViewScope>(
-            drawing, s_lastServed, "MannequinRenderer/live",
+        if (MagelightUIModeActive() != Carrier::kForUiMode) {
+            const double now = SteadyMs();
+            if (now - s_actorCarrierSwitchMs.load(std::memory_order_acquire) >= 1000.0) {
+                s_actorCarrierSwitchMs.store(now, std::memory_order_release);
+                Phantasm::PresentHandoff::Scope renderScope;
+                Phantasm::PresentHandoff::AddTask([]() {
+                    s_actorCarrierSwitchMs.store(-1e18, std::memory_order_release);
+                    LiveLock lock;
+                    if (AnyActorViewActive()) EnsureActorCarrierShown();
+                });
+                SKSE::log::info("MannequinRenderer/live: UI mode {} - switching to the carrier for it",
+                                Carrier::kForUiMode ? "ended" : "began");
+            }
+            return;
+        }
+        DrawCarrierTurns<Carrier, ActorViewScope>(
+            drawing, s_actorLastServed, "MannequinRenderer/live",
             [](ID3D11Device* device, ID3D11DeviceContext* context, LiveD3DStateBackup& saved,
                DrawTimingCore::Timer& timer) {
                 NoteLiveStep(kStepCarrier, "the carrier menu runs (actor view {})", true);
@@ -23637,6 +23688,9 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                 EndActorLive();
             });
     }
+
+    void ActorCarrierMenu::PostDisplay() { ActorCarrierPostDisplay<ActorCarrierMenu>(); }
+    void ActorCarrierUiMenu::PostDisplay() { ActorCarrierPostDisplay<ActorCarrierUiMenu>(); }
 
     void ItemCarrierMenu::PostDisplay()
     {

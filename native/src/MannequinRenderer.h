@@ -73,7 +73,7 @@ namespace Phantasm
         // keepLook marks and the `here` light. Game thread.
         void ResetTransientState();
 
-        // Registers the two carrier menus (Carriers.h) with the engine's UI. Once, at kDataLoaded (main.cpp);
+        // Registers the carrier menus (Carriers.h) with the engine's UI. Once, at kDataLoaded (main.cpp);
         // a second call does nothing. Until it has run every live start is refused ("unrenderable").
         static void RegisterCarriers();
         static void PrewarmLiveShaders();

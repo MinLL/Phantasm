@@ -1,8 +1,8 @@
 #pragma once
 // Phantasm - the carrier menus: invisible engine menus that exist for their PostDisplay, the engine's per-frame
-// UI-render callback, where each live frame is drawn (MannequinRenderer.cpp). The actor carrier is open while a
+// UI-render callback, where each live frame is drawn (MannequinRenderer.cpp). An actor carrier is open while a
 // client holds a drawing actor view, during play as much as in a menu; the item carrier while the item view runs.
-// Both load a shipped blank movie (Interface/phantasm.swf).
+// All load a shipped blank movie (Interface/phantasm.swf).
 
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
@@ -15,6 +15,13 @@
 
 namespace Phantasm
 {
+    // A Magelight page holds UI mode (Magelight opens no engine menu of its own for it). Any thread.
+    inline bool MagelightUIModeActive()
+    {
+        static const auto* s_magelight = MAGELIGHT_API::RequestApi4();
+        return s_magelight && s_magelight->IsUIModeActive();
+    }
+
     // The VR object tail every carrier needs: RE::IMenu is 0x30 bytes on SE/AE but 0x40 on VR, where the engine
     // reads unk30, unk34 and a BSFixedString menuName at 0x38 on every menu, which CommonLibSSE-NG's cross-runtime
     // build does not declare. At the SE size the VR engine reads garbage past the object (a CTD on open).
@@ -28,8 +35,7 @@ namespace Phantasm
         RE::UI_MESSAGE_RESULTS ProcessMessage(RE::UIMessage& msg) override
         {
             if (msg.type != RE::UI_MESSAGE_TYPE::kUserEvent) return RE::IMenu::ProcessMessage(msg);
-            static const auto* s_magelight = MAGELIGHT_API::RequestApi4();
-            if (!s_magelight || !s_magelight->IsUIModeActive()) return RE::UI_MESSAGE_RESULTS::kPassOn;
+            if (!MagelightUIModeActive()) return RE::UI_MESSAGE_RESULTS::kPassOn;
             if (auto* d = static_cast<RE::BSUIMessageData*>(msg.data)) {
                 static std::unordered_set<std::string> s_seen;   // one line per event name (the UI thread's)
                 const std::string ev = d->fixedStr.c_str() ? d->fixedStr.c_str() : "";
@@ -58,29 +64,51 @@ namespace Phantasm
         }
     };
 
-    // The actor views' carrier. Not an item menu (it may stay open during play, where the item-menu count would
-    // change how the game treats the open menus) and it allows saving. kDontHideCursorWhenTopmost: under Magelight
-    // (no engine menu of its own) the carrier is the topmost engine menu while a page shows a view, and without the
-    // flag the engine stops updating the cursor.
-    class ActorCarrierMenu : public CarrierMenu<ActorCarrierMenu>
+    // The actor views' carriers, one open at a time: ActorCarrierMenu in play, ActorCarrierUiMenu while a Magelight
+    // page holds UI mode. Neither is an item menu (they may stay open during play, where the item-menu count would
+    // change how the game treats the open menus) and both allow saving. Only the UI-mode one has
+    // kDontHideCursorWhenTopmost: under Magelight the carrier is then the topmost engine menu, and without the flag
+    // the engine stops updating the cursor. In play the flag must stay off: while any open menu has it, the game
+    // refuses every menu key but Pause and Journal (Tween, Wait, the Quick menus). The engine counts a menu's flags
+    // when it opens and closes, so a change of UI mode switches carriers instead of changing an open one's flags.
+    template <class Self, bool kUiMode>
+    class ActorCarrierBase : public CarrierMenu<Self>
+    {
+    public:
+        static constexpr bool kForUiMode = kUiMode;
+
+    protected:
+        ActorCarrierBase()
+        {
+            this->menuFlags.set(RE::UI_MENU_FLAGS::kCustomRendering,
+                                RE::UI_MENU_FLAGS::kRendersUnderPauseMenu,
+                                RE::UI_MENU_FLAGS::kAdvancesUnderPauseMenu,
+                                RE::UI_MENU_FLAGS::kAllowSaving);
+            if constexpr (kUiMode) this->menuFlags.set(RE::UI_MENU_FLAGS::kDontHideCursorWhenTopmost);
+        }
+    };
+
+    class ActorCarrierMenu : public ActorCarrierBase<ActorCarrierMenu, false>
     {
     public:
         static constexpr const char* MENU_NAME = "PhantasmActorCarrier";
-
-        ActorCarrierMenu()
-        {
-            menuFlags.set(RE::UI_MENU_FLAGS::kCustomRendering,
-                          RE::UI_MENU_FLAGS::kRendersUnderPauseMenu,
-                          RE::UI_MENU_FLAGS::kAdvancesUnderPauseMenu,
-                          RE::UI_MENU_FLAGS::kAllowSaving,
-                          RE::UI_MENU_FLAGS::kDontHideCursorWhenTopmost);
-        }
 
         static RE::IMenu* Create() { return new ActorCarrierMenu(); }
 
         void PostDisplay() override;   // MannequinRenderer.cpp
     };
     static_assert(sizeof(ActorCarrierMenu) == 0x40, "a carrier must match the VR IMenu size (0x40)");
+
+    class ActorCarrierUiMenu : public ActorCarrierBase<ActorCarrierUiMenu, true>
+    {
+    public:
+        static constexpr const char* MENU_NAME = "PhantasmActorCarrierUI";
+
+        static RE::IMenu* Create() { return new ActorCarrierUiMenu(); }
+
+        void PostDisplay() override;   // MannequinRenderer.cpp
+    };
+    static_assert(sizeof(ActorCarrierUiMenu) == 0x40, "a carrier must match the VR IMenu size (0x40)");
 
     // The item view's carrier. It carries the item-menu flag: the Inventory3DManager the item view borrows is an item
     // menu's, and opening with the flag keeps UI::numItemMenus engine-managed (EngineItemMenuOpen discounts it).

@@ -121,12 +121,18 @@ The rules SA learned the hard way, kept:
 ## 4. Carriers and when drawing happens
 
 The engine calls a menu's `PostDisplay` once per frame in its UI phase; that is where every live frame is drawn. There
-are two invisible carrier menus (`Carriers.h`), each with the VR IMenu tail (0x40 bytes) and a blank movie
+are three invisible carrier menus (`Carriers.h`), each with the VR IMenu tail (0x40 bytes) and a blank movie
 (`Interface/phantasm.swf`):
 
 - **`PhantasmActorCarrier`** is shown while an actor view draws (a client's or a shot's), during play as in a menu,
   and hides itself when none does. It is **not** an item menu (during play the item-menu count would change how the
   game treats open menus) and it allows saving. Its gate is "a view draws", never a client's menu.
+- **`PhantasmActorCarrierUI`** takes its place while a Magelight page holds UI mode. It is the same menu plus
+  `kDontHideCursorWhenTopmost`: Magelight opens no engine menu of its own, so the carrier is then the topmost one, and
+  without the flag the engine stops updating the cursor. The flag cannot be on in play: while any open menu carries
+  it, the game's menu keys open nothing but the pause menu and the journal (Tween, Wait, the Quick menus). The engine
+  counts a menu's flags as it opens and closes, so a change of UI mode switches carriers (the wrong one draws nothing
+  and posts the switch) rather than changing an open carrier's flags.
 - **`PhantasmItemCarrier`** carries the item-menu flag the item view's borrowed Inventory3DManager needs. It is shown
   while an item view draws (a client's `OpenItemView` or an item still) and hides itself when none does. It does not
   allow saving, so the game refuses to save while it is open.
