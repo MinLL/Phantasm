@@ -14,6 +14,7 @@
 #include "../nr/PhantasmNR.h"
 
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace Phantasm::NeuralStills
@@ -22,7 +23,7 @@ namespace Phantasm::NeuralStills
     {
         bool                      enabled = true;   // [NeuralRendering] Enabled: off keeps the folder for later
         std::string               folder;   // UTF-8, as typed: empty = off, "auto", or a folder (NeuralSourceCore)
-        bool                      unsignedCopies = true;   // a copy NVIDIA's loader refuses is loaded directly
+        bool                      unsignedCopies = true;   // an unsigned copy is loaded directly
         NeuralStillCore::Settings settings;
         bool                      live      = false;   // actor live views too (NeuralLive)
         float                     liveScale = 0.5f;    // NR's size against twice a live view's shown size, at most its offscreen, 0.25..1
@@ -74,14 +75,16 @@ namespace Phantasm::NeuralStills
 
     /// Runs NR on the shot on the NR worker and calls done there with the result, or with the shot unchanged when NR
     /// fails. done must not touch game state: post to the game thread from it.
-    void Submit(MannequinRenderer::PortraitShot shot, std::function<void(MannequinRenderer::PortraitShot)> done);
+    /// The host holds a slot through delivery. An expired request skips the work and returns empty to free the slot.
+    void Submit(MannequinRenderer::PortraitShot shot, std::weak_ptr<void> lifetime,
+                std::function<void(MannequinRenderer::PortraitShot)> done);
 
     /// NR's live entry points.
     struct LiveApi
     {
-        PhantasmNR_LiveAttachFn   attach   = nullptr;
-        PhantasmNR_LiveEvaluateFn evaluate = nullptr;
-        PhantasmNR_LiveDetachFn   detach   = nullptr;
+        PhantasmNR_LiveAttachFn      attach   = nullptr;
+        PhantasmNR_LiveTryEvaluateFn evaluate = nullptr;
+        PhantasmNR_LiveDetachFn      detach   = nullptr;
     };
 
     /// The live entry points once NR has started, else null. Any thread.
@@ -92,4 +95,5 @@ namespace Phantasm::NeuralStills
 
     /// The settings in force, as NR takes them: the followed mod's over Phantasm.ini's. Any thread.
     PhantasmNR_Settings CurrentSettings();
+    bool TryLiveSettings(PhantasmNR_Settings& settings);
 }

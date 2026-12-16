@@ -20,14 +20,14 @@ namespace Phantasm::NeuralInProc
     {
         HMODULE                   g_module = nullptr;
         std::atomic<bool>         g_running{ false };
-        PhantasmNR_LogFn          g_log      = nullptr;
-        PhantasmNR_StartFn        g_start    = nullptr;
-        PhantasmNR_ProcessFn      g_process  = nullptr;
-        PhantasmNR_TrimFn         g_trim     = nullptr;
-        PhantasmNR_LiveAttachFn   g_attach   = nullptr;
-        PhantasmNR_LiveEvaluateFn g_evaluate = nullptr;
-        PhantasmNR_LiveDetachFn   g_detach   = nullptr;
-        PhantasmNR_ShutdownFn     g_shutdown = nullptr;
+        PhantasmNR_LogFn             g_log      = nullptr;
+        PhantasmNR_StartFn           g_start    = nullptr;
+        PhantasmNR_ProcessFn         g_process  = nullptr;
+        PhantasmNR_TrimFn            g_trim     = nullptr;
+        PhantasmNR_LiveAttachFn      g_attach   = nullptr;
+        PhantasmNR_LiveTryEvaluateFn g_evaluate = nullptr;
+        PhantasmNR_LiveDetachFn      g_detach   = nullptr;
+        PhantasmNR_ShutdownFn        g_shutdown = nullptr;
 
         void SetError(char* error, std::uint32_t cap, const char* text)
         {
@@ -188,7 +188,7 @@ namespace Phantasm::NeuralInProc
         PNR_FN(g_process, PhantasmNR_ProcessFn, "PhantasmNR_Process")
         PNR_FN(g_trim, PhantasmNR_TrimFn, "PhantasmNR_Trim")
         PNR_FN(g_attach, PhantasmNR_LiveAttachFn, "PhantasmNR_LiveAttach")
-        PNR_FN(g_evaluate, PhantasmNR_LiveEvaluateFn, "PhantasmNR_LiveEvaluate")
+        PNR_FN(g_evaluate, PhantasmNR_LiveTryEvaluateFn, "PhantasmNR_LiveTryEvaluate")
         PNR_FN(g_detach, PhantasmNR_LiveDetachFn, "PhantasmNR_LiveDetach")
         PNR_FN(g_shutdown, PhantasmNR_ShutdownFn, "PhantasmNR_Shutdown")
 #undef PNR_FN
@@ -259,14 +259,15 @@ namespace Phantasm::NeuralInProc
         return ok;
     }
 
-    int LiveEvaluate(std::uint64_t waitValue, std::uint64_t signalValue, int reset, const PhantasmNR_Settings* settings,
+    int LiveEvaluate(std::uint64_t waitValue, std::uint64_t signalValue, int reset,
+                     const PhantasmNR_Settings* settings, PhantasmNR_LiveTiming* timing,
                      char* error, std::uint32_t errorCap)
     {
         if (!g_running.load()) {
             SetError(error, errorCap, kNotLoaded);
             return 0;
         }
-        return g_evaluate(waitValue, signalValue, reset, settings, error, errorCap);
+        return g_evaluate(waitValue, signalValue, reset, settings, timing, error, errorCap);
     }
 
     void LiveDetach()

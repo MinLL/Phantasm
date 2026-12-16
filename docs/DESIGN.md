@@ -230,7 +230,8 @@ Queries (`QueryHint`, answered by a `Reply` whose `json` is):
   new: `LiveViewLifecycleCore::DecideGpuFrame`); one that needs a new object in it (a resize) ends too. Host starts
   nothing in that window: the views that would start stay `Waiting("busy")`, and a timer thread posts one
   `Reconcile` when the window has passed (never a task that posts itself again). Host learns the window from the refusal event, so its window ends no
-  earlier than the renderer's. A shader compile failure is also reported as `gpu-unavailable` and never clears, so
+  earlier than the renderer's. Once game data has loaded and a client has registered, Phantasm starts compiling
+  the live shaders on a worker. GPU resource creation stays on the render thread. A shader compile failure is also reported as `gpu-unavailable` and never clears, so
   Host opens no window for it: the waiting views end at once, each start refused in turn. A compile whose constant
   buffers or particle vertices the bytecode lays out differently from the C++ records counts as failed
   (`ShaderContractCore`, checked by reflection at every compile and by the self-tests on the renderer's own text).
@@ -316,7 +317,8 @@ actor shows (any client's view: the one drawing), for a client that sends the vi
   it is (logged). The view keeps drawing frames until then; one that draws none for 8 seconds answers `timed-out`.
 - **What:** that frame cut to its drawn area and scaled down to fit `w` x `h` (never up, and off the render
   thread), RGBA8 sRGB on the view's backdrop (opaque: the alpha is 255 where the backdrop shows), handed to `done` once
-  on the game thread, outside any render phase. The read-back is one GPU stall of the frame. Nothing is drawn for it alone: the camera, light, pose and scene are the view's.
+  on the game thread, outside any render phase. Requests due together share a copy of that frame, including the
+  view's camera, light, pose and scene. Subsequent draws and resizes leave the captured pixels unchanged.
 - **No picture** (`ok` false, `reason`): `not-drawing` (no view of that actor is drawing when the request is taken),
   `view-ended` (it ended first), `timed-out`, `read-failed`. `done` is not called once the client is released.
 - **Refused:** a null `done`, a zero actor, a side of 0 or over 4096 (`BadArgument`), an unknown client
@@ -339,7 +341,28 @@ actor shows (any client's view: the one drawing), for a client that sends the vi
   `cancelled` (`CancelStill`, or the shot's view ended). Before 0.4.0 also `view-drawing`: a shot waited for the
   views and a view's start cancelled it. One shot (a Cutout, a Portrait or an item still) runs at a time; Host queues the rest in order
   (`busy` only past 32 waiting), answers a cancelled one `cancelled`, drops a released client's, and answers every
-  waiting one `cancelled` on a game load.
+  waiting one `cancelled` on a game load. A started shot retains its callback in a game-thread table after capture
+  frees the slot. On neural completion the worker posts pixels and the request ID. Cancellation, completion and
+  game load remove the answer before calling the client. Release removes it silently. Late results are discarded.
+- **D3D11 still readback.** The render thread submits one staging copy per shot or batch of Figure requests.
+  On later turns it tries `Map` with `D3D11_MAP_FLAG_DO_NOT_WAIT` once per pending copy. If the GPU is still
+  drawing, the renderer leaves that copy pending and moves on. A shot keeps its captured dimensions and pose.
+  A live view can keep drawing. After copying the rows and unmapping, the renderer retains one spare staging
+  texture for the same device, size and format. Cancellation and timeout discard a pending copy.
+- **Neural GPU ownership.** Only a successful queue submission makes the still fence pending. A refused submission
+  has no signal to wait for. A wait that times out after ten seconds leaves the command buffer and images in use.
+  The worker checks for completion before reuse or trim. Device loss stops further still submissions on that device.
+- **Draw diagnostics.** Each carrier batches CPU timings over approximately two seconds. For a peak of at least
+  8 ms, the log records the view and form plus setup, draw passes, still work, neural processing and publication
+  for that draw. View 0 denotes the shot slot. The slowest readback of at least 2 ms gets its own line with staging
+  allocation, copy submission, map and row transfer times for that turn. Readback is part of still time. The
+  `readback ready` samples report elapsed time from submission through successful map, the sum of all map calls
+  including retries, row transfer time, poll count and staging reuse. Elapsed time includes intervening frames.
+  The slowest draw passes and live neural stage each have an independent 4 ms reporting threshold. Passes cover
+  shadows, floor and opaque geometry, overlays and eyes, strands, blending and effects. Neural timings cover
+  attachment, input preparation, D3D11 signal and flush, Vulkan lock attempts, fence polling, NGX evaluation,
+  queue submission and output commands. Busy counts distinguish view, settings, fence, NGX and queue contention.
+  These measurements exclude background neural work and do not measure GPU execution time.
 - **Shots need no UI host.** A shot publishes no image, so it needs no Magelight; neither does a `hostless` live view
   since 1.0.0 (section 1, Requirements).
 - **Shots of one actor in a row share their collect.** After a shot its view lingers
@@ -420,15 +443,20 @@ the lock 36 ms, and stills of any size load none). A settings page that turns NR
 that window: the player asked for it, and the page says it is starting. What is left: a library of the driver's that is slow to start still
 holds the game for that long (the start watches the lock and the log names the library, at once when a hold passes
 half a second); a fault in NVIDIA's code is the game's crash; NVIDIA's NGX core is one module, shared with the
-player's mod; and NR's memory is the game's. NVIDIA's loader takes only an NVIDIA-signed library built for the GPU. A
-signed copy it refuses is not run at all; an unsigned one (a community build for an older GPU, a pre-release one) is,
-unless `Unsigned = 0`, loaded and called through the library's own Vulkan entry points, the ones the loader calls. The
-library asks Windows which module calls it and takes only NVIDIA's loader, so the private copy's own imports of
+player's mod; and NR's memory is the game's. NVIDIA's loader takes only an NVIDIA-signed library built for the GPU,
+and it also turns such a library down once another library in the process was started without it (measured: an
+unsigned or renamed copy started directly first, as Open Shaders starts its own). A signed copy it refuses is loaded
+directly, and so is an unsigned one (a community build for an older GPU, a pre-release one) unless `Unsigned = 0`:
+loaded and called through the library's own Vulkan entry points, the ones the loader calls. The library asks Windows
+which module calls it and takes only NVIDIA's loader, so the private copy's own imports of
 `GetModuleFileName` are pointed at an answer naming the loader; its start and its feature's creation run behind a
 fault guard, so a copy built for another GPU is a refusal. One worker thread starts NR (when the mod it follows had
 its own NR off at kDataLoaded: as soon as that mod turns NR on, or with `Prestart = 0` at the first shot or view after
 that: a shot is then answered late by the seconds NR takes to start, a view shown as drawn meanwhile) and runs every
-shot, so the shot queue does not wait for it; the answer is posted back to the game thread. NR's switch, style and strengths are the ones the player
+actor shot that uses NR. Three slots cover queued images, processing and results posted back to the game thread.
+When all three are occupied, actor shots wait in the existing request queue before capture. An item shot can
+still start. Cancellation invalidates the job so the worker can skip it, but its slot stays occupied until the
+completion task runs. NR's switch, style and strengths are the ones the player
 set in the mod the library belongs to (`Follow`, `NeuralSettingsCore`: Skyrim Upscaler's `SkyrimUpscaler.ini`, Theo's
 Render Pipeline's ini under its user ini, Open Shaders' `SettingsUser.json`, told apart by the folder the library was
 found in), laid over `Phantasm.ini`'s, which stand for what the mod does not set; the worker reads the files again
@@ -448,9 +476,13 @@ side cap, so 0.5 is the size shown on every view, at most the offscreen: `LiveVi
 texture NR's Vulkan device imports by NT handle, with the frame's depth; a shared D3D11 fence is signalled and
 flushed; NR is queued to wait for that value and signal the next; only once it is queued does the game's context wait for
 the next value (on the GPU) and scale NR's answer back into the offscreen, so the game never waits for a signal that
-will not come. A frame NR cannot queue is published as drawn and turns live NR off for the session. NR keeps its
-history with no motion vectors (measured: the answer barely moves with the figure) and starts it again when the
-actor or the offscreen changes; a size change or a view of another size attaches again on the worker, and nothing is
+will not come. The render thread tries the view, settings, NGX and queue locks without waiting and polls the
+next command buffer's fence with zero timeout. A busy resource leaves the original image in place and asks for
+another draw even on a static view. Only a successful queue submission advances the command buffer ring. On a
+skip, the next D3D11 input follows the last issued signal, with no wait for a missing output. An actual failure
+or a fence still busy after two seconds disables live NR for the session. The private `PhantasmNR_LiveTryEvaluate`
+export distinguishes busy from failed. Install both DLLs together. NR keeps history without motion vectors and
+starts it again after skipping an evaluation or when the actor or the offscreen changes; a size change or a view of another size attaches again on the worker, and nothing is
 attached after `kIdleDetachMs` without a frame. While NR is being set up for a view its frames are published as drawn
 and `Process` asks for the next one, so a view whose picture does not change still gets one frame through NR. A frame still (`StillOfView`) is taken before NR, as drawn.
 
@@ -485,6 +517,23 @@ What the actor view draws of an actor's effects:
   node. A spell readied, swapped or put away while a view is open recollects it (a signature of the hand casters and
   the mirror's weapons hint, compared each frame); a recollect of the same art keeps its particles running. Its
   pieces are transient: a kept look never holds them.
+- **Cloth and hair physics are the view's own**: the view cannot read FSMP's simulated bones, so each bone an SMP
+  file of what the actor wears simulates (mass above 0) swings on a spring at its tip, pulled toward where the pose
+  puts it, at the bone's length and inside the cone its constraints give (`MannequinSpringCore`,
+  `MannequinPhysicsCore::SmpSpringParams`); a CBPC bone runs CBPC's own step. The same springs run in a view that
+  follows the game (`LivePhysicsCore`), under a clip the view plays, and in a still, where each rests where it would
+  settle. Two things stand in for SMP's world (`MannequinCollisionCore`):
+  - **The body is fourteen capsules** between the drawn skeleton's joints (thighs, calves, the hips, the trunk, the
+    shoulders, neck, skull, upper arms and forearms), their radii on the lean side of a body and scaled with each
+    joint. A spring's bone that passes through one is turned out of it about its own position, up to 80 degrees from
+    rest whatever its cone; one that hangs across a limb from above (a skirt's bone over a raised thigh) is laid
+    along the limb, so the piece lies over it and is not parted around it. A bone of the body itself (a breast,
+    belly or buttock an SMP body simulates), a bone rooted deep in a capsule and every CBPC bone are left alone. A
+    skeleton without those joints (a creature's) has no capsules.
+  - **Gravity is the difference from the pose the piece was made in**: what was down in the skin's bind pose,
+    carried by the bone's rest as the pose turns it, against down now. A piece hangs as authored while its bone is
+    upright and turns toward the ground by `kHangShare` of the tilt as the pose tips it over, inside its cone.
+  The log's physics lines count the bones kept out of the body, the capsule joints found and the bones with gravity.
 - **An engine-hidden root**: when the engine hides the actor's root and most shapes below it still show (the player's
   third-person root in first person), the hidden shapes below it stay out (blood shells, a hidden duplicate body, a
   helmet a toggle hid). When most shapes below are hidden too, the flags are read as a fade's and nothing is left out
@@ -507,6 +556,8 @@ Known gaps:
 
 | gap | what it costs | why not yet |
 |-----|---------------|-------------|
+| SMP collision is a stand-in | cloth and hair stay out of fourteen body capsules, not out of the body's real shape: a piece can still dip into a breast, a belly, a wide hip or the face, into a hand, a foot or a weapon, into another piece of clothing or another actor, and through the floor; a bone is tested as a line, so a wide panel between two bones can cut a limb's edge; a bone rooted inside a capsule is not moved at all; the radii are estimates for a lean body and do not follow the weight slider or a body morph | the view has neither SMP's collision meshes nor its solver; closer shapes need per-vertex data from the drawn body (its skin partition), and cloth against cloth needs the pieces' own shapes |
+| SMP gravity is a stand-in | a piece turns toward the ground by a fixed share of its bone's tilt, limited by its cone; it has no weight, wind or inertia of its own beyond the spring's, and a creature's pieces get none of the collision | SMP's per-bone mass, gravity factor and constraint frames are not read; the spring keeps one stiffness for every bone |
 | Effect-shader membranes (`BSShaderProperty::effectData`) and enchantment art | a ghost's membrane is drawn (its ability's lasting shader, GhostFXShader: `MembraneCore`, read from the records by `ReadActorMembrane`, drawn at the shader's persistent alpha ratios by `PS_Membrane` after the transparent passes, its own pieces faint under it, in live views and stills alike). Not drawn: anyone else's lasting shader (the gains are matched to a ghost), a spell's or a hit's passing shader (Oak/Stone/Ebonyflesh, illusion), an enchanted weapon's glow (its membrane and its EnchantArt, which drew frozen before and is now left out), a shader's particles, its palette and subtractive edge, its pulse, its skin-only and no-weapons flags, the effect's conditions, and a ghost among a scene's other actors (drawn solid) | the other lasting shaders once their gains are matched; the passing shaders from a per-tick snapshot of the animated `effectData`; the particles as a `RendererFx` system |
 | Actor fade (`SetAlpha`) | a ghost whose look is a script's fade rather than a lasting shader (Katria) draws solid | whether a partial `SetAlpha` reaches the opaque pieces' material alpha needs checking in game first; then such pieces move to the blend pass behind a depth pre-pass (never `BSFadeNode::currentFade`, the distance fade) |
 | An actor the game's camera does not see | an NPC the engine culls (behind the player, out of view) may not have its effect controllers advanced, so its effects hold still as when paused | the view reads what the engine animated and runs no controller itself |

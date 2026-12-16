@@ -36,8 +36,9 @@ namespace Phantasm::NeuralInProc
     int  LiveAttach(std::uint32_t width, std::uint32_t height, void* colorIn, void* depthIn, void* colorOut, void* fence,
                     char* error, std::uint32_t errorCap);
     /// Render thread.
-    int  LiveEvaluate(std::uint64_t waitValue, std::uint64_t signalValue, int reset, const PhantasmNR_Settings* settings,
-                      char* error, std::uint32_t errorCap);
+    int  LiveEvaluate(std::uint64_t waitValue, std::uint64_t signalValue, int reset,
+                     const PhantasmNR_Settings* settings, PhantasmNR_LiveTiming* timing,
+                     char* error, std::uint32_t errorCap);
     void LiveDetach();
 
     /// Ends NGX and Vulkan. The libraries stay loaded: unloading them would start the loader lock's work again.

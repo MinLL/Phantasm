@@ -18,9 +18,12 @@
 #include "CastingArtCore.h"
 #include "LiveViewBudgetCore.h"
 #include "ViewStatsCore.h"
+#include "DrawTimingCore.h"
+#include "StillReadback.h"
 #include "LiveViewSizingCore.h"
 #include "LiveViewLifecycleCore.h"
 #include "MannequinClipCore.h"
+#include "MannequinCollisionCore.h"
 #include "MannequinSpringCore.h"
 #include "MannequinPhysicsCore.h"
 #include "LivePhysicsCore.h"
@@ -1381,13 +1384,11 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     // ── Live shaders ──
     // The HLSL is a constant, so its entry points compile once per process,
     // at O3, on a worker thread: a live frame never waits for them (it draws
-    // nothing until they are ready), a session that never opens a live view
-    // pays nothing, and a device refusing the objects built from the blobs
-    // never recompiles them. A failed compile is final. Two stages: the five
-    // every live view needs (VS/PS main, the shadow clip, the floor), begun
-    // by the first live start, and the item view's four particle shaders
-    // (CompileFxShaders), begun by the first item view with particles, whose
-    // failure turns only those particles off.
+    // nothing until they are ready), a session without clients pays nothing,
+    // and a device refusing the objects built from the blobs
+    // never recompiles them. A failed compile is final. The six common shaders
+    // start once a client and the game data are ready. The item view's four particle shaders
+    // (CompileFxShaders) start with the first item view with particles. Their failure disables only those particles.
     namespace LVL = LiveViewLifecycleCore;
 
     // ── The live views' state lock ──
@@ -1498,7 +1499,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         return true;
     }
 
-    // Compiles the five entry points every live view draws with and publishes the result.
+    // Compiles the six entry points every live view draws with and publishes the result.
     static void CompileLiveShaders()
     {
         const auto t0 = std::chrono::steady_clock::now();
@@ -1522,17 +1523,23 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         }
     }
 
-    // Idempotent; any thread. Without a thread the compile runs here, so the
-    // state never stays Compiling.
-    static void StartLiveShaderCompile()
+    // Speculative compilation must never run inline. A real draw can still retry if thread creation failed.
+    static void StartLiveShaderCompile(bool prewarm = false)
     {
         auto expected = LVL::ShaderBuild::NotStarted;
         if (!s_shaderBuild.compare_exchange_strong(expected, LVL::ShaderBuild::Compiling)) return;
         try {
             std::thread(CompileLiveShaders).detach();
+            if (prewarm) SKSE::log::info("Phantasm: prewarming live shaders");
         } catch (const std::system_error&) {
-            CompileLiveShaders();
+            if (prewarm) s_shaderBuild.store(LVL::ShaderBuild::NotStarted);
+            else CompileLiveShaders();
         }
+    }
+
+    void MannequinRenderer::PrewarmLiveShaders()
+    {
+        StartLiveShaderCompile(true);
     }
 
     // The four particle entry points, compiled from kShaderHLSL's declarations followed by kFxShaderHLSL, so an
@@ -11234,6 +11241,9 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         return ImageHostProbeCore::DrawsHostless(
             static_cast<ImageHostProbeCore::Answer>(s_imageHostAnswer.load(std::memory_order_relaxed)));
     }
+    // Completed copies share one idle texture. In-flight copies belong to the job or live view that took them.
+    static auto& s_readbackCache = NeverDestroyed<StillReadback::Cache>();
+
     struct LiveImage;
     // Every LiveImage alive (each view's), for RepointLiveImagesToBlank and SelectLiveImage. Under LiveLock.
     static auto& s_liveImages = NeverDestroyed<std::vector<LiveImage*>>();
@@ -11278,6 +11288,8 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         bool                      dirty = true;
         bool                      refusalLogged = false;  // a refused registration logs once, not per frame
         bool                      lastSeen = false;       // the actor view shows a kept look: its ok status says so
+        StillReadback::Copy       figureCopy;
+        std::uint32_t             figureW = 0, figureH = 0;   // viewport at copy time, before a possible resize
         LiveTargets               targets;                // the offscreen this image shows
         std::uint32_t             waitedFrames = 0;       // frames its view had no turn (LiveViewBudgetCore)
         // Its frame rates (ViewStatsCore; QueryHint("stats")): `publishes` counts PublishLiveImage and `upToDate` the
@@ -11477,6 +11489,9 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     // Under LiveLock.
     struct PortraitJob
     {
+        StillReadback::Copy       copy;
+        float                     standingPx = 0;
+        bool                      classicPose = false;
         bool                                  active   = false;
         bool                                  starting = false;
         RE::FormID                            fid      = 0;
@@ -11522,6 +11537,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     // it does in PortraitJob. Under LiveLock.
     struct ItemShotJob
     {
+        StillReadback::Copy copy;
         bool                                  active   = false;
         bool                                  starting = false;
         RE::FormID                            fid      = 0;
@@ -11880,6 +11896,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             // Every view's offscreen is the old device's: released, so a frame builds its view's again, even after a
             // refusal in between. The particles' buffer too: DrawFxParticles would bind it at the same size.
             RepointLiveImagesToBlank();
+            s_readbackCache.spare.Reset();
             for (LiveImage* img : s_liveImages) img->targets = {};
             s_liveBlankSRV.Reset();
             const std::uint32_t   clear = 0;
@@ -12400,15 +12417,55 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     }
 
     static void TendItemShot(ID3D11Device* device, ID3D11DeviceContext* context, const ItemLiveState& lv,
-                             bool fxPending);
+                             bool fxPending, DrawTimingCore::Frame& timing);
     static void FinishItemShot(bool ok, MannequinRenderer::PortraitShot shot, std::string why);
+    static void FinishPortrait(bool ok, MannequinRenderer::PortraitShot shot, std::string why);
+
+    // No redraw while a shot is being transferred. A live Figure, by contrast, still gets its normal frame.
+    static StillReadback::Result PollReadback(ID3D11Device* device, ID3D11DeviceContext* context,
+                                              StillReadback::Copy& copy, MannequinRenderer::PortraitShot& shot,
+                                              DrawTimingCore::Frame& timing)
+    {
+        const auto result = copy.Poll(device, context, s_readbackCache, shot.rgba, timing);
+        if (result == StillReadback::Result::Ready) {
+            shot.width = timing.width;
+            shot.height = timing.height;
+            // A single shot may be the last draw before a menu closes. Report its latency even without a later turn.
+            static unsigned samples = 0;
+            if (samples < 4 || timing.polls > 2 || timing.Readback() >= 2.0) {
+                ++samples;
+                SKSE::log::info("Phantasm: readback ready view={} form={:08X} {}x{} reused={} polls={} "
+                                "latency {:.2f}ms, all maps {:.3f}ms, rows {:.3f}ms",
+                                timing.view, timing.form, timing.width, timing.height, timing.reused, timing.polls,
+                                timing.latency, timing.mapTotal, timing.rows);
+            }
+        }
+        return result;
+    }
+
+    static void PollShot(ID3D11Device* device, ID3D11DeviceContext* context, bool item, DrawTimingCore::Timer& timer)
+    {
+        timer.Enter(&DrawTimingCore::Frame::stills);
+        MannequinRenderer::PortraitShot shot;
+        auto& copy = item ? s_itemShot.copy : s_portrait.copy;
+        const auto result = PollReadback(device, context, copy, shot, timer.frame);
+        if (result == StillReadback::Result::Waiting) return;
+        const bool ok = result == StillReadback::Result::Ready;
+        if (item) {
+            FinishItemShot(ok, std::move(shot), ok ? "" : "read-failed");
+        } else {
+            shot.standingPx = s_portrait.standingPx;
+            shot.classicPose = s_portrait.classicPose;
+            FinishPortrait(ok, std::move(shot), ok ? "" : "the read-back failed");
+        }
+    }
 
     // One live item frame: card + item into the supersampled offscreen,
     // which is the view's image (a shot's on a transparent ground, read back by TendItemShot instead). `device` and
     // `context` are the engine's (never null).
     // PostDisplay's LiveD3DStateBackup puts back every slot this binds.
     static void DrawItemLiveFrame(ID3D11Device* device, ID3D11DeviceContext* context,
-                                  LiveD3DStateBackup& saved)
+                                  LiveD3DStateBackup& saved, DrawTimingCore::Timer& timer)
     {
         auto& lv = ItemLive();
         s_drawOrigin = XMFLOAT3(0.0f, 0.0f, 0.0f);
@@ -12416,6 +12473,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         // failed to resolve) still draws the stage card, which is then the
         // view's whole image.
         if (!lv.active || lv.rectW < 4.0f || lv.rectH < 4.0f) {
+            return;
+        }
+        if (InItemShot() && s_itemShot.copy.Pending()) {
+            PollShot(device, context, true, timer);
             return;
         }
         if (InItemLinger() && !InItemShot()) {
@@ -12545,17 +12606,22 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         SortBackToFront(blendPieces, camForward);
 
         // ── Item shadow depth passes (key + fill; glass/blend skipped) ──
+        timer.Pass(&DrawTimingCore::Passes::shadows);
         DrawLiveShadowMaps(context, gpu, vp, iLightVP, iFillVP, ShadowCasters(opaquePieces, eyePieces, alphaPieces));
 
         const auto drawItemPiece = [&](const GeometryEntry& g, float alphaCode = 0.0f, float emitMode = -1.0f) {
             DrawLivePiece(context, gpu, cb, base, g, viewProj, PieceView::Item, alphaCode, emitMode);
         };
+        timer.Pass(&DrawTimingCore::Passes::opaque);
         // Pass 1 — opaque, cutouts included (depth-write on).
         for (const auto* g : opaquePieces) drawItemPiece(*g);
+        timer.Pass(&DrawTimingCore::Passes::detail);
         // Pass 1b — blended eyes (DrawEyePass).
         DrawEyePass(context, gpu, eyePieces, drawItemPiece);
+        timer.Pass(&DrawTimingCore::Passes::strands);
         // Pass 2 — hair-shader strands (DrawStrandPass).
         DrawStrandPass(context, gpu, alphaPieces, drawItemPiece);
+        timer.Pass(&DrawTimingCore::Passes::blend);
         // Pass 3 — blended pieces: straight alpha (additive where the
         // alpha property adds), farthest first; depth written only by a piece
         // the game draws writing it (blendDepthWrite).
@@ -12570,14 +12636,17 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             }
             EndSceneDepth(context);
         }
+        timer.Pass(&DrawTimingCore::Passes::effects);
         // Pass 4 — particles (RendererFx).
         if (fxStage == LVL::FxStage::Ready) DrawFxParticles(context, gpu, cb, lv.fx, view, viewProj, cameraPos);
 
         if (shot) {
-            TendItemShot(device, context, lv, fxStage == LVL::FxStage::Pending);
+            timer.Enter(&DrawTimingCore::Frame::stills);
+            TendItemShot(device, context, lv, fxStage == LVL::FxStage::Pending, timer.frame);
             return;
         }
         // The offscreen IS the view's image.
+        timer.Enter(&DrawTimingCore::Frame::publish);
         if (!PublishLiveImage(ItemImg(), lv.fid, lv.geometry.size())) {
             EndItemLive();
             return;
@@ -12610,6 +12679,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     // Stored matrices are XMFLOAT4X4: ActorLiveState is not 16-byte aligned.
     namespace MC = MannequinClipCore;
     namespace MS = MannequinSpringCore;
+    namespace MK = MannequinCollisionCore;
     namespace MP = MannequinPhysicsCore;
     namespace LPC = LivePhysicsCore;
     struct ClipRigNode
@@ -12745,9 +12815,20 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             MP::CbpcState    cs;
             MP::CbpcPose     pose;   // the last step's, for a pose pass that repeats
             MP::CbpcPose     rest;   // CBPC's rest at the bake, already in the captured bone
+            // A tip spring and the body (MannequinCollisionCore): whether the body's capsules stop it, and the
+            // direction that is down in its skin's bind pose, in the bone's own frame (hasDown), for its gravity.
+            bool             collides = false;
+            bool             hasDown  = false;
+            XMFLOAT3         localDown{};
         };
         std::vector<Spring>                                springs;
         std::vector<std::int32_t>                          springOf;
+        // The rig nodes the body's capsules are built from, by MK::Joint (-1: the rig has none).
+        std::array<std::int32_t, MK::kJointCount>          bodyNodes = [] {
+            std::array<std::int32_t, MK::kJointCount> a{};
+            a.fill(-1);
+            return a;
+        }();
         float                                              springYaw = 0.0f;
         std::chrono::steady_clock::time_point              springAt{};
         bool                                               springsMoving = false;
@@ -13058,6 +13139,8 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             XMFLOAT3                              lastPos{ 0, 0, 0 };
             std::chrono::steady_clock::time_point at{};   // the last step; {} for none
             float                                 springYaw = 0.0f;   // the orbit yaw the state last turned with
+            // The live nodes the body's capsules are built from, by MK::Joint (null: the skeleton has none).
+            std::array<RE::NiPointer<RE::NiAVObject>, MK::kJointCount> bodyNodes;
             int                                   smp = 0, cbpc = 0, carried = 0, chains = 0;
             std::uint32_t                         ticks = 0, gameMoved = 0;   // for the log line
         };
@@ -16993,6 +17076,29 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
     }
 
+    // What was down in a skin's bind pose, in a bone's own frame (skinToBone as NiTransformToXM gives it): the
+    // spring's gravity reference (ClipPlayer::Spring::localDown). Keeps the first one a spring is given.
+    static void SetSpringDown(ClipPlayer::Spring& s, const XMMATRIX& skinToBone)
+    {
+        if (s.hasDown || s.source != ClipPlayer::Spring::Source::kSmp) return;
+        const XMVECTOR d = XMVector3TransformNormal(XMVectorSet(0.0f, 0.0f, -1.0f, 0.0f), skinToBone);
+        const float    l = XMVectorGetX(XMVector3Length(d));
+        if (!(l > 1e-4f) || !std::isfinite(l)) return;
+        XMStoreFloat3(&s.localDown, XMVectorScale(d, 1.0f / l));
+        s.hasDown = true;
+    }
+
+    // A capsule joint from a node's world, relative to ref.
+    static MK::JointPose BodyJointAt(const XMMATRIX& world, FXMVECTOR ref)
+    {
+        MK::JointPose j;
+        const XMVECTOR p = XMVectorSubtract(world.r[3], ref);
+        j.p     = MS::Vec3{ XMVectorGetX(p), XMVectorGetY(p), XMVectorGetZ(p) };
+        j.scale = XMVectorGetX(XMVector3Length(world.r[0]));
+        j.has   = std::isfinite(j.p.x) && std::isfinite(j.p.y) && std::isfinite(j.p.z) && j.scale > 1e-3f && std::isfinite(j.scale);
+        return j;
+    }
+
     // A point along the bone's offset from `from` (its parent or the node it rides), kSpringLeafLength past it: the
     // tip of a bone with no child of its own.
     constexpr float kSpringLeafLength = 8.0f;
@@ -17058,15 +17164,23 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     // spring's tip (st.tip, relative to ref, the actor's position), a CBPC bone's from its parent's world (parentW)
     // and its gravity reference's (gravityW, null for the parent's). dt steps the spring first (a negative dt only
     // applies the current state, for a pose pass that repeats). moving is set when the spring has not settled.
+    // A tip spring stays out of `body` (the figure's capsules relative to ref, or null for none) and hangs by the
+    // down its skin was made with (MannequinCollisionCore).
     static XMMATRIX ApplySpring(ClipPlayer::Spring& s, const XMMATRIX& world, const XMMATRIX& parentW, const XMMATRIX* gravityW,
-                                FXMVECTOR ref, float dt, bool& moving)
+                                FXMVECTOR ref, float dt, bool& moving, const MK::Body* body)
     {
         if (s.source == ClipPlayer::Spring::Source::kCbpc) return ApplyCbpc(s, world, parentW, gravityW, ref, dt, moving);
         const XMVECTOR origin = world.r[3];
         const XMVECTOR target = XMVector3TransformCoord(XMLoadFloat3(&s.localTip), world);
         if (dt >= 0.0f) {
             const auto v = [&](FXMVECTOR x) { return ToVec3(XMVectorSubtract(x, ref)); };
-            if (MS::Step(s.st, v(origin), v(target), s.params, dt)) moving = true;
+            MS::Vec3   hang{};
+            if (s.hasDown) {
+                const XMVECTOR down = XMVector3Normalize(XMVector3TransformNormal(XMLoadFloat3(&s.localDown), world));
+                const float    len  = XMVectorGetX(XMVector3Length(XMVectorSubtract(target, origin)));
+                hang                = MK::HangAccel(ToVec3(down), len, s.params.stiffness);
+            }
+            if (MK::Step(s.st, v(origin), v(target), s.params, dt, hang, s.collides ? body : nullptr)) moving = true;
         }
         if (!s.st.primed) return world;
         const XMVECTOR tip  = XMVectorAdd(XMVectorSet(s.st.tip.x, s.st.tip.y, s.st.tip.z, 0.0f), ref);
@@ -17588,8 +17702,9 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             }
         }
         if (found != MP::SmpBoneIndex::Found::kBone || !b.dynamic) return false;
-        s.source = Source::kSmp;
-        s.params = MP::SmpSpringParams(b);
+        s.source   = Source::kSmp;
+        s.params   = MP::SmpSpringParams(b);
+        s.collides = !MK::IsBodyBone(name);
         return true;
     }
 
@@ -17627,6 +17742,13 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             tree.push_back(o);
             const char* nm = o->name.c_str();
             if (!spine2 && nm && MC::EqualsI(nm, MP::kCbpcBreastGravityBone)) spine2 = o;
+            if (nm && nm[0] == 'N') {   // the capsule joints are all "NPC ..."
+                for (int j = 0; j < MK::kJointCount; ++j) {
+                    if (!sim.bodyNodes[static_cast<std::size_t>(j)] && MC::EqualsI(nm, MK::kJointNames[j])) {
+                        sim.bodyNodes[static_cast<std::size_t>(j)] = RE::NiPointer<RE::NiAVObject>(o);
+                    }
+                }
+            }
             if (auto* node = o->AsNode()) {
                 for (auto& c : node->GetChildren()) {
                     if (c) stack.push_back(c.get());
@@ -17714,8 +17836,15 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             RE::NiSkinInstance* si = g.liveSkin.get();
             if (!g.livePalette || !si || !si->bones || sim.skins.contains(si)) continue;
             auto& map = sim.skins[si];
+            auto* sd  = si->skinData.get();
             for (std::uint32_t i = 0, n = PaletteBoneCount(si, *g.livePalette); i < n; ++i) {
-                if (const auto it = sim.of.find(si->bones[i]); it != sim.of.end()) map.emplace_back(i, it->second);
+                const auto it = sim.of.find(si->bones[i]);
+                if (it == sim.of.end()) continue;
+                map.emplace_back(i, it->second);
+                const std::int32_t sp = sim.nodes[static_cast<std::size_t>(it->second)].spring;
+                if (sp >= 0 && sd && SkinBoneDataCovers(si, sd)) {
+                    SetSpringDown(sim.springs[static_cast<std::size_t>(sp)], NiTransformToXM(ShippedSkinToBone(sd, i)));
+                }
             }
         }
     }
@@ -17728,9 +17857,14 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         if (lv.simLogSession != ActorTrace().session && sim.ticks >= kLiveSimLogTicks) {
             lv.simLogSession = ActorTrace().session;
             SKSE::log::info("MannequinRenderer/physics: live physics for {:08X}: {} bone(s) simulated ({} by SMP, {} by "
-                            "CBPC), {} chain(s), {} bone(s) carried on them; the game's own physics moved some of them "
-                            "on {} of {} ticks",
-                            lv.fid, sim.smp + sim.cbpc, sim.smp, sim.cbpc, sim.chains, sim.carried, sim.gameMoved, sim.ticks);
+                            "CBPC), {} chain(s), {} bone(s) carried on them, {} kept out of the body ({} of {} capsule "
+                            "joints found), {} with gravity; the game's own physics moved some of them on {} of {} ticks",
+                            lv.fid, sim.smp + sim.cbpc, sim.smp, sim.cbpc, sim.chains, sim.carried,
+                            std::count_if(sim.springs.begin(), sim.springs.end(), [](const ClipPlayer::Spring& s) { return s.collides; }),
+                            std::count_if(sim.bodyNodes.begin(), sim.bodyNodes.end(), [](const auto& n) { return n != nullptr; }),
+                            static_cast<int>(MK::kJointCount),
+                            std::count_if(sim.springs.begin(), sim.springs.end(), [](const ClipPlayer::Spring& s) { return s.hasDown; }),
+                            sim.gameMoved, sim.ticks);
         }
         if (sim.nodes.empty()) return;
         const auto     p       = actor->GetPosition();
@@ -17771,6 +17905,15 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         const XMVECTOR ref = XMVectorSet(sim.origin.x, sim.origin.y, sim.origin.z, 1.0f);
         bool           moving = false;
         bool           game   = false;
+        // The body the springs stay out of, from the live joints as the view poses them (none simulated).
+        MK::Body body;
+        if (!sim.springs.empty()) {
+            MK::Skeleton sk;
+            for (int j = 0; j < MK::kJointCount; ++j) {
+                if (const auto* o = sim.bodyNodes[static_cast<std::size_t>(j)].get()) sk.j[j] = BodyJointAt(PosedWorld(o), ref);
+            }
+            MK::BuildBody(sk, body);
+        }
         for (std::size_t i = 0; i < sim.nodes.size(); ++i) {
             auto&           n  = sim.nodes[i];
             RE::NiAVObject* o  = n.obj.get();
@@ -17785,7 +17928,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                 // The spring steps either way, so it is warm when the game lets the bone go. CBPC moves a bone by
                 // its local, which the rest already carries; FSMP writes its world.
                 const XMMATRIX gw     = n.gravity ? PosedWorld(n.gravity.get()) : XMMatrixIdentity();
-                const XMMATRIX sprung = ApplySpring(s, w, pw, n.gravity ? &gw : nullptr, ref, dt, moving);
+                const XMMATRIX sprung = ApplySpring(s, w, pw, n.gravity ? &gw : nullptr, ref, dt, moving, &body);
                 if (!n.game) {
                     w = sprung;
                 } else {
@@ -18166,6 +18309,16 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             cp.springOf[i] = static_cast<std::int32_t>(cp.springs.size());
             cp.springs.push_back(spring);
         }
+        // Each rig spring's gravity reference, from a skin that holds its bone (BindClipSkins ran first), and the
+        // joints the body's capsules are built from.
+        for (const auto& sk : cp.skins) {
+            for (std::size_t i = 0; i < sk.rig.size() && i < sk.skinToBone.size(); ++i) {
+                const std::int32_t r = sk.rig[i];
+                if (r <= 0 || static_cast<std::size_t>(r) >= cp.springOf.size() || cp.springOf[static_cast<std::size_t>(r)] < 0) continue;
+                SetSpringDown(cp.springs[static_cast<std::size_t>(cp.springOf[static_cast<std::size_t>(r)])], XMLoadFloat4x4(&sk.skinToBone[i]));
+            }
+        }
+        for (int j = 0; j < MK::kJointCount; ++j) cp.bodyNodes[static_cast<std::size_t>(j)] = RigNodeNamed(rig, MK::kJointNames[j]);
     }
 
     // Whether a node is a lag bone: a BSLagBoneController (a weapon trail's) moves it. Raw engine memory: the bake
@@ -18334,6 +18487,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                                                  spring.gravityRef > 0 ? &rig.liveWorld[static_cast<std::size_t>(spring.gravityRef)] : nullptr);
                     }
                     if (chosen && (cbpc || SpringLocalTip(w, SpringLeafTip(w, onW.r[3]), spring.localTip))) {
+                        SetSpringDown(spring, XMLoadFloat4x4(&sk.skinToBone[i]));
                         sk.spring[i] = static_cast<std::int32_t>(cp.springs.size());
                         cp.springs.push_back(spring);
                     }
@@ -18716,11 +18870,14 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         const auto driven = std::count_if(drawn.begin(), drawn.end(), [](std::int32_t k) { return k >= 0; });
         // Layered, the self-check measures the pose the takes draw together.
         const PoseMatch& check = layered ? layers.match : pick.match;
-        int        byCbpc = 0, bySmp = 0;
+        int        byCbpc = 0, bySmp = 0, colliding = 0, hanging = 0;
         for (const auto& s : cp.springs) {
             byCbpc += s.source == ClipPlayer::Spring::Source::kCbpc;
             bySmp += s.source == ClipPlayer::Spring::Source::kSmp;
+            colliding += s.collides;
+            hanging += s.hasDown;
         }
+        const auto joints = std::count_if(cp.bodyNodes.begin(), cp.bodyNodes.end(), [](std::int32_t r) { return r > 0; });
         const int  shots  = static_cast<int>(std::count_if(cp.takes.begin(), cp.takes.end(), [](const ClipTake& x) {
             return MC::CanBreakInto(x.baseLoop, x.mode, x.name);
         }));
@@ -18734,7 +18891,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                         ph.cbpc ? fmt::format("; CBPC: {} bone(s) set, body armour '{}', {} breast bone(s) scaled by it",
                                               ph.cbpcBones.size(), CbpcArmorName(ph.cbpcArmor), ph.cbpcArmorScaled)
                                 : std::string{},
-                        ph.smp.Files() > 0 ? fmt::format("; SMP: {} file(s) naming {} bone(s)", ph.smp.Files(), ph.smp.Bones())
+                        ph.smp.Files() > 0 ? fmt::format("; SMP: {} file(s) naming {} bone(s), {} kept out of the body ({} of "
+                                                         "{} capsule joints found), {} with gravity",
+                                                         ph.smp.Files(), ph.smp.Bones(), colliding, joints,
+                                                         static_cast<int>(MK::kJointCount), hanging)
                                            : std::string{},
                         (skins.stillSkins.empty() ? std::string{} : fmt::format("; skins no clip moves: {}", skins.stillSkins)) +
                             (skins.stillPieces.empty() ? std::string{}
@@ -19497,9 +19657,22 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         world[0] = rootW;
         bool           springsMoving = false;
         const XMVECTOR springRef     = XMVectorSet(pos.x, pos.y, pos.z, 1.0f);
+        // The body the tip springs stay out of (MannequinCollisionCore), from this frame's joints: built before the
+        // last pass, so a rig with a colliding spring takes a pass more to pose the joints first.
+        const bool collide = std::any_of(cp.springs.begin(), cp.springs.end(), [](const ClipPlayer::Spring& s) { return s.collides; }) &&
+                             std::any_of(cp.bodyNodes.begin(), cp.bodyNodes.end(), [](std::int32_t r) { return r > 0; });
+        MK::Body   body;
         // A node attached to a later one reads that node's world from the pass before.
-        const int passes = cp.attachForward ? 3 : 1;
+        const int passes = cp.attachForward ? 3 : (collide ? 2 : 1);
         for (int pass = 0; pass < passes; ++pass) {
+            if (collide && pass == passes - 1) {
+                MK::Skeleton sk;
+                for (int j = 0; j < MK::kJointCount; ++j) {
+                    const std::int32_t r = cp.bodyNodes[static_cast<std::size_t>(j)];
+                    if (r > 0 && static_cast<std::size_t>(r) < cp.nodes.size()) sk.j[j] = BodyJointAt(world[static_cast<std::size_t>(r)], springRef);
+                }
+                MK::BuildBody(sk, body);
+            }
             for (std::size_t i = 1; i < cp.nodes.size(); ++i) {
                 const ClipRigNode& n       = cp.nodes[i];
                 const bool         onNode  = n.attachTo >= 0;
@@ -19556,7 +19729,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                     const auto      gr = static_cast<std::size_t>(sp.gravityRef);
                     const XMMATRIX* gw = sp.gravityRef > 0 && gr < cp.nodes.size() && (gr < i || pass > 0) ? &world[gr] : nullptr;
                     world[i] = ApplySpring(sp, world[i], parentW, gw, springRef, pass == passes - 1 ? springDt : -1.0f,
-                                           springsMoving);
+                                           springsMoving, &body);
                 }
             }
         }
@@ -19581,7 +19754,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                         auto&           sp = cp.springs[static_cast<std::size_t>(sk.spring[i])];
                         const auto      gr = static_cast<std::size_t>(sp.gravityRef);
                         const XMMATRIX* gw = sp.gravityRef > 0 && gr < cp.nodes.size() ? &world[gr] : nullptr;
-                        boneW = ApplySpring(sp, boneW, onW, gw, springRef, springDt, springsMoving);
+                        boneW = ApplySpring(sp, boneW, onW, gw, springRef, springDt, springsMoving, &body);
                     }
                 } else {
                     continue;
@@ -20519,39 +20692,12 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         PostPortraitDone(std::move(done), ok, std::move(shot), std::move(why));
     }
 
-    // The offscreen as the shot's pixels: a staging copy, mapped and read row by row (one stall, once per shot).
-    static bool ReadPortraitShot(ID3D11Device* device, ID3D11DeviceContext* context,
-                                 MannequinRenderer::PortraitShot& shot)
-    {
-        if (!LT().rtTex) return false;
-        D3D11_TEXTURE2D_DESC td{};
-        LT().rtTex->GetDesc(&td);
-        td.Usage          = D3D11_USAGE_STAGING;
-        td.BindFlags      = 0;
-        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        td.MiscFlags      = 0;
-        ComPtr<ID3D11Texture2D> staging;
-        if (FAILED(device->CreateTexture2D(&td, nullptr, &staging))) return false;
-        context->CopyResource(staging.Get(), LT().rtTex.Get());
-        D3D11_MAPPED_SUBRESOURCE map{};
-        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
-        const std::size_t row = static_cast<std::size_t>(td.Width) * 4;
-        shot.width  = td.Width;
-        shot.height = td.Height;
-        shot.rgba.resize(row * td.Height);
-        for (UINT y = 0; y < td.Height; ++y) {
-            std::memcpy(shot.rgba.data() + row * y, static_cast<const std::uint8_t*>(map.pData) + map.RowPitch * y, row);
-        }
-        context->Unmap(staging.Get(), 0);
-        return true;
-    }
-
     // After a shot's frame is drawn: once the figure, its textures, the pose and the face have settled for two
-    // frames (or kPortraitTimeout passed with the figure drawn), the offscreen is read back for the caller and the
-    // shot ends (FinishPortrait: the view lingers). distance is the camera's from the figure. Inside the frame's
+    // frames (or kPortraitTimeout passed with the figure drawn), the offscreen is copied for a later turn.
+    // PollShot ends the shot (FinishPortrait: the view lingers). distance is the camera's from the figure. Inside the frame's
     // crash net.
     static void TendPortrait(ID3D11Device* device, ID3D11DeviceContext* context, const ActorLiveState& lv,
-                             float distance)
+                             float distance, DrawTimingCore::Frame& timing)
     {
         auto&      job = s_portrait;
         const auto now = std::chrono::steady_clock::now();
@@ -20582,20 +20728,18 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             SKSE::log::info("MannequinRenderer/portrait: {:08X} taken unsettled (pose {}, face {})", job.fid, pose,
                             face);
         }
-        MannequinRenderer::PortraitShot shot;
-        if (!ReadPortraitShot(device, context, shot)) {
+        if (!job.copy.Start(device, context, LT().rtTex.Get(), s_readbackCache, timing)) {
             FinishPortrait(false, {}, "the read-back failed");
             return;
         }
-        // The figure stands kHumanHeight x its figure scale, the height the camera framed.
-        shot.standingPx = CompanionCutoutCore::kHumanHeight * lv.frameScale *
-                          CompanionCutoutCore::PixelsPerUnit(shot.height, distance, kActorFovDeg);
-        shot.classicPose = lv.unboundClassic;
-        if (shot.classicPose) {
+        // Keep the actual capture's framing and pose, even if the actor changes before the pixels arrive.
+        job.standingPx = CompanionCutoutCore::kHumanHeight * lv.frameScale *
+                         CompanionCutoutCore::PixelsPerUnit(timing.height, distance, kActorFovDeg);
+        job.classicPose = lv.unboundClassic;
+        if (job.classicPose) {
             SKSE::log::info("MannequinRenderer/portrait: {:08X} taken in the classic pose ({} unbound skin(s))", job.fid,
                             lv.unboundSkins);
         }
-        FinishPortrait(true, std::move(shot), {});
     }
 
     // Ends the item shot and tells its caller. On success the view lingers (s_itemLinger) for a next shot of the same
@@ -20622,9 +20766,9 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
 
     // After an item shot's frame is drawn: once it has drawn a few frames and its effects have run
     // StillShotCore::kItemSettleMs with their particle shaders built (or kItemTimeoutMs passed), the offscreen is
-    // read back for the caller and the view ends. Inside the frame's crash net.
+    // copied for a later turn. Inside the frame's crash net.
     static void TendItemShot(ID3D11Device* device, ID3D11DeviceContext* context, const ItemLiveState& lv,
-                             bool fxPending)
+                             bool fxPending, DrawTimingCore::Frame& timing)
     {
         auto& job = s_itemShot;
         if (lv.geometry.empty()) {
@@ -20639,12 +20783,9 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             SKSE::log::info("ItemRenderer/shot: {:08X} taken unsettled (frames {}, effects pending {})", job.fid,
                             job.frames, fxPending);
         }
-        MannequinRenderer::PortraitShot shot;
-        if (!ReadPortraitShot(device, context, shot)) {
+        if (!job.copy.Start(device, context, LT().rtTex.Get(), s_readbackCache, timing)) {
             FinishItemShot(false, {}, "read-failed");
-            return;
         }
-        FinishItemShot(true, std::move(shot), {});
     }
 
     // ── The view's scene: other actors drawn in its frame (the "scene" hint, SetSceneCast) ──
@@ -21156,6 +21297,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         MannequinRenderer::PortraitDone       done;
         std::chrono::steady_clock::time_point askedAt{};
         int                                   readyFrames = 0;
+        bool                                  submitted = false;
     };
     static auto& s_stills = NeverDestroyed<std::vector<StillJob>>();
     static constexpr auto kStillTimeout = std::chrono::seconds(4);
@@ -21183,11 +21325,12 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
 
     // The shot cut to the drawn w x h and scaled to fit maxW x maxH, each output pixel the mean of the source pixels it
     // covers (in the stored sRGB bytes: a picture to look at, not to light).
-    static void FitStill(MannequinRenderer::PortraitShot& shot, std::uint32_t drawnW, std::uint32_t drawnH,
+    static void FitStill(const MannequinRenderer::PortraitShot& source, MannequinRenderer::PortraitShot& shot,
+                         std::uint32_t drawnW, std::uint32_t drawnH,
                          std::uint32_t maxW, std::uint32_t maxH)
     {
-        const std::uint32_t srcW = (std::min)(drawnW ? drawnW : shot.width, shot.width);
-        const std::uint32_t srcH = (std::min)(drawnH ? drawnH : shot.height, shot.height);
+        const std::uint32_t srcW = (std::min)(drawnW ? drawnW : source.width, source.width);
+        const std::uint32_t srcH = (std::min)(drawnH ? drawnH : source.height, source.height);
         if (srcW == 0 || srcH == 0) return;
         const double        scale = (std::min)({ 1.0, static_cast<double>(maxW) / srcW, static_cast<double>(maxH) / srcH });
         const std::uint32_t outW  = (std::max)(1u, static_cast<std::uint32_t>(srcW * scale));
@@ -21199,7 +21342,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                 const std::uint32_t x0 = x * srcW / outW, x1 = (std::max)(x0 + 1, (x + 1) * srcW / outW);
                 std::uint32_t       sum[4]{};
                 for (std::uint32_t sy = y0; sy < y1; ++sy) {
-                    const std::uint8_t* row = shot.rgba.data() + (static_cast<std::size_t>(sy) * shot.width + x0) * 4;
+                    const std::uint8_t* row = source.rgba.data() + (static_cast<std::size_t>(sy) * source.width + x0) * 4;
                     for (std::uint32_t sx = x0; sx < x1; ++sx, row += 4) {
                         for (int c = 0; c < 4; ++c) sum[c] += row[c];
                     }
@@ -21214,51 +21357,72 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         shot.height = outH;
     }
 
-    // After a view's frame is drawn: hands each still of its actor that is due the frame (one read-back for all).
-    // drawnW x drawnH is the frame's viewport in the offscreen. Inside the frame's crash net.
-    static void TendStills(ID3D11Device* device, ID3D11DeviceContext* context, const ActorLiveState& lv,
-                           std::uint32_t drawnW, std::uint32_t drawnH)
+    // The submitted batch shares the original pixels. Requests arriving during transfer wait for a fresh frame.
+    static void AnswerFigures(std::shared_ptr<const MannequinRenderer::PortraitShot> source)
     {
-        if (s_stills.empty()) return;
-        const auto now   = std::chrono::steady_clock::now();
-        const bool ready = StillSceneSettled(lv);
-        bool                            read = false, readOk = false;
-        MannequinRenderer::PortraitShot frame;
+        auto& img = ActorImg();
         for (auto it = s_stills.begin(); it != s_stills.end();) {
-            if (it->view != ActorImg().view || it->fid != lv.fid) {
+            if (it->view != img.view || !it->submitted) {
                 ++it;
                 continue;
             }
-            it->readyFrames = ready ? it->readyFrames + 1 : 0;
-            if (it->readyFrames < 2 && now - it->askedAt < kStillTimeout) {
-                ActorImg().dirty = true;   // keep drawing frames until one is due
-                ++it;
-                continue;
-            }
-            if (!read) {
-                read   = true;
-                readOk = ReadPortraitShot(device, context, frame);
-                if (it->readyFrames < 2) {
-                    SKSE::log::info("MannequinRenderer/still: {:08X} taken unsettled after {} s", lv.fid,
-                                    std::chrono::duration_cast<std::chrono::seconds>(kStillTimeout).count());
-                }
-            }
-            if (readOk) {
-                // Scaled in the posted task, off the render thread.
-                auto fit = [done = std::move(it->done), drawnW, drawnH, maxW = it->maxW, maxH = it->maxH,
-                            fid = lv.fid](bool ok, MannequinRenderer::PortraitShot shot, std::string why) mutable {
-                    if (ok) {
-                        FitStill(shot, drawnW, drawnH, maxW, maxH);
-                        SKSE::log::info("MannequinRenderer/still: {:08X} {}x{}", fid, shot.width, shot.height);
-                    }
+            if (source) {
+                auto fit = [done = std::move(it->done), source, drawnW = img.figureW, drawnH = img.figureH,
+                            maxW = it->maxW, maxH = it->maxH, fid = it->fid]
+                           (bool ok, MannequinRenderer::PortraitShot shot, std::string why) mutable {
+                    FitStill(*source, shot, drawnW, drawnH, maxW, maxH);
+                    SKSE::log::info("MannequinRenderer/still: {:08X} {}x{}", fid, shot.width, shot.height);
                     done(ok, std::move(shot), std::move(why));
                 };
-                PostPortraitDone(std::move(fit), true, frame, {});
+                PostPortraitDone(std::move(fit), true, {}, {});
             } else {
                 PostPortraitDone(std::move(it->done), false, {}, "read-failed");
             }
             it = s_stills.erase(it);
         }
+    }
+
+    static void PollFigures(ID3D11Device* device, ID3D11DeviceContext* context, DrawTimingCore::Timer& timer)
+    {
+        auto& img = ActorImg();
+        timer.Enter(&DrawTimingCore::Frame::stills);
+        MannequinRenderer::PortraitShot frame;
+        const auto result = PollReadback(device, context, img.figureCopy, frame, timer.frame);
+        if (result != StillReadback::Result::Waiting) {
+            if (result == StillReadback::Result::Ready)
+                AnswerFigures(std::make_shared<MannequinRenderer::PortraitShot>(std::move(frame)));
+            else
+                AnswerFigures({});
+            for (const auto& job : s_stills) {
+                if (job.view == img.view) img.dirty = true;
+            }
+        }
+        timer.Enter(&DrawTimingCore::Frame::setup);
+    }
+
+    static void TendStills(ID3D11Device* device, ID3D11DeviceContext* context, const ActorLiveState& lv,
+                           std::uint32_t drawnW, std::uint32_t drawnH, DrawTimingCore::Frame& timing)
+    {
+        auto& img = ActorImg();
+        if (s_stills.empty() || img.figureCopy.Pending() || timing.polls) return;
+        const auto now = std::chrono::steady_clock::now();
+        const bool ready = StillSceneSettled(lv);
+        bool due = false;
+        for (auto& job : s_stills) {
+            if (job.view != img.view || job.fid != lv.fid) continue;
+            job.readyFrames = ready ? job.readyFrames + 1 : 0;
+            if (job.readyFrames < 2 && now - job.askedAt < kStillTimeout) continue;
+            if (!due && job.readyFrames < 2) {
+                SKSE::log::info("MannequinRenderer/still: {:08X} taken unsettled after {} s", lv.fid,
+                                std::chrono::duration_cast<std::chrono::seconds>(kStillTimeout).count());
+            }
+            job.submitted = true;
+            due = true;
+        }
+        if (!due) return;
+        img.figureW = drawnW;
+        img.figureH = drawnH;
+        if (!img.figureCopy.Start(device, context, LT().rtTex.Get(), s_readbackCache, timing)) AnswerFigures({});
     }
 
     void MannequinRenderer::ExpireStills()
@@ -21267,10 +21431,20 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         const auto now = std::chrono::steady_clock::now();
         std::erase_if(s_stills, [&](StillJob& j) {
             if (now - j.askedAt < kStillGiveUp) return false;
-            SKSE::log::info("MannequinRenderer/still: {:08X} - the view drew no frame in time", j.fid);
+            SKSE::log::info("MannequinRenderer/still: {:08X} - timed out awaiting {}", j.fid,
+                            j.submitted ? "readback" : "a settled frame");
             PostPortraitDone(std::move(j.done), false, {}, "timed-out");
             return true;
         });
+        for (const auto& v : s_actorViews) {
+            auto& img = v->image;
+            if (!img.figureCopy.Pending()) continue;
+            if (std::none_of(s_stills.begin(), s_stills.end(),
+                             [&](const StillJob& j) { return j.view == img.view && j.submitted; })) {
+                img.figureCopy = {};
+                img.dirty = true;
+            }
+        }
     }
 
     bool MannequinRenderer::StillOfView(RE::FormID actorFormId, std::uint32_t maxWidth, std::uint32_t maxHeight,
@@ -21667,10 +21841,15 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     // handed to TendPortrait instead. The parameters as DrawItemLiveFrame's.
     static std::atomic<int> s_rebuildsRunning{ 0 };   // LiveRebuildActor3D's engine rebuilds now running
     static void DrawActorLiveFrame(ID3D11Device* device, ID3D11DeviceContext* context,
-                                   LiveD3DStateBackup& saved)
+                                   LiveD3DStateBackup& saved, DrawTimingCore::Timer& timer)
     {
         auto& lv = ActorLive();
         if (!lv.active) return;
+        if (InPortrait() && s_portrait.copy.Pending()) {
+            PollShot(device, context, false, timer);
+            return;
+        }
+        if (ActorImg().figureCopy.Pending()) PollFigures(device, context, timer);
         if (InShotLinger() && !InPortrait()) {
             if (std::chrono::steady_clock::now() >= s_shotLinger.until) EndActorLive();
             return;
@@ -21956,8 +22135,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         };
 
         // ── Shadow depth passes (key + fill) ────
+        timer.Pass(&DrawTimingCore::Passes::shadows);
         DrawLiveShadowMaps(context, gpu, vp, lightVP, fillVP, ShadowCasters(opaquePieces, eyePieces, alphaPieces));
 
+        timer.Pass(&DrawTimingCore::Passes::opaque);
         // Pass 0 — the shadow-only floor (the floor hint), never seen from below.
         if (!portrait && MirrorLightingCore::FloorDraws(ActorHints().floor,
                                                         XMVectorGetZ(cameraPos), floorZ)) {
@@ -21966,6 +22147,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
 
         // Pass 1 — opaque (depth-write on).
         for (const auto* g : opaquePieces) drawActorPiece(*g);
+        timer.Pass(&DrawTimingCore::Passes::detail);
         // Pass 1b — RaceMenu overlays (alpha blend, no depth-write). An overlay
         // lies on the opaque skin it copies, so it goes before everything
         // blended in front of that skin: the eyes' soft lash edges, then the
@@ -21989,8 +22171,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             context->OMSetDepthStencilState(gpu->depthStateNoWrite.Get(), 0);
             for (const auto* g : decalPieces) drawActorPiece(*g);
         }
+        timer.Pass(&DrawTimingCore::Passes::strands);
         // Pass 3 — hair/brow/lash strands (DrawStrandPass).
         DrawStrandPass(context, gpu, alphaPieces, drawActorPiece);
+        timer.Pass(&DrawTimingCore::Passes::blend);
         // Pass 4 — alpha-blended gear: straight alpha (additive where the
         // alpha property adds), farthest first; depth written only by a piece
         // the game draws writing it (blendDepthWrite).
@@ -22005,6 +22189,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             }
             EndSceneDepth(context);
         }
+        timer.Pass(&DrawTimingCore::Passes::effects);
         // Pass 4b — a ghost's own pieces (MembraneCore), after the transparent passes so what is behind it shows: the
         // opaque ones' depth first, so only the nearest surface takes the rest, then them faint over the scene (the
         // blend factor, Look::baseAlpha). No shadow: the shadow pass never saw them.
@@ -22046,21 +22231,29 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             DrawFxParticles(context, gpu, cb, lv.castingFx.rig, view, viewProj, cameraPos, s_drawOrigin);
         }
 
+        timer.Enter(&DrawTimingCore::Frame::stills);
         if (portrait) {
-            TendPortrait(device, context, lv, dist);
+            TendPortrait(device, context, lv, dist, timer.frame);
             return;
         }
-        TendStills(device, context, lv, static_cast<std::uint32_t>(vp.Width), static_cast<std::uint32_t>(vp.Height));
+        TendStills(device, context, lv, static_cast<std::uint32_t>(vp.Width), static_cast<std::uint32_t>(vp.Height),
+                   timer.frame);
+        timer.Enter(&DrawTimingCore::Frame::neural);
         // A frame still is the frame as drawn; the published image goes through NR first when NeuralLive is on.
         const bool neuralPending = NeuralLive::Process(device, context, LT().rtTex.Get(), LT().srv.Get(), LT().depthTex.Get(),
                                                        LT().depthCopyTex.Get(), LT().depthCopySRV.Get(), plan.offW,
-                                                       plan.offH, lv.rectW, lv.rectH, ActorImg().view, lv.fid);
+                                                       plan.offH, lv.rectW, lv.rectH, ActorImg().view, lv.fid, timer.frame.nr);
         // The offscreen IS the client's image.
+        timer.Enter(&DrawTimingCore::Frame::publish);
         if (!PublishLiveImage(ActorImg(), lv.fid, lv.geometry.size())) {
             EndActorLive();
             return;
         }
-        if (castingStage == LVL::FxStage::Pending || neuralPending) ActorImg().dirty = true;
+        // Publication clears dirty. A static view still needs a second settled frame for a queued Figure.
+        const bool waiting = !s_stills.empty() && !ActorImg().figureCopy.Pending() &&
+                             std::any_of(s_stills.begin(), s_stills.end(),
+                                         [&](const StillJob& j) { return j.view == ActorImg().view; });
+        if (castingStage == LVL::FxStage::Pending || neuralPending || waiting) ActorImg().dirty = true;
     }
 
     // ── Idle release ────────────────────────────────────────────────────
@@ -22093,6 +22286,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         RepointLiveImagesToBlank();
         s_nifParticles.clear();
         s_triCache.clear();
+        s_readbackCache.spare.Reset();
         for (LiveImage* img : s_liveImages) img->targets = {};
         if (auto* gpu = s_gpuCache.get()) {
             gpu->shadowTex.Reset();
@@ -23009,6 +23203,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                             st.faceChanges, st.paletteUploads, st.paletteSkips);
         }
         s_liveUploadStats = {};
+        ActorImg().figureCopy = {};
         std::erase_if(s_stills, [&](StillJob& still) {
             if (still.view != ActorImg().view) return false;
             PostPortraitDone(std::move(still.done), false, {}, "view-ended");
@@ -23231,32 +23426,61 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     void MannequinRenderer::FitShot(PortraitShot& shot, std::uint32_t maxW, std::uint32_t maxH)
     {
         const std::uint32_t before = shot.height;
-        FitStill(shot, shot.width, shot.height, maxW, maxH);
+        FitStill(shot, shot, shot.width, shot.height, maxW, maxH);
         if (before && shot.height != before) shot.standingPx *= static_cast<float>(shot.height) / static_cast<float>(before);
     }
 
-    // Draw-cost telemetry for one carrier: average and worst frame over 2 s windows, logged only for a window whose
-    // worst frame took kSlowLiveFrameMs or more (a collect, the first build, a slow machine), so an idle view writes
-    // nothing. VR runs the menu phase per eye, so `calls` can exceed frames.
+    // One carrier, independent peaks per reporting interval. VR can draw once per eye.
     struct LiveDrawAcc
     {
-        double total = 0, worst = 0;
+        DrawTimingCore::Peak peak;
+        double total = 0;
         int    calls = 0;
         std::chrono::steady_clock::time_point last{};
 
-        void Note(const char* tag, std::chrono::steady_clock::time_point t0)
+        void Note(const char* tag, DrawTimingCore::Timer& timer)
         {
             static constexpr double kSlowLiveFrameMs = 8.0;
-            const auto   now = std::chrono::steady_clock::now();
-            const double ms  = std::chrono::duration<double, std::milli>(now - t0).count();
-            total += ms;
-            worst = std::max(worst, ms);
+            const auto now = std::chrono::steady_clock::now();
+            timer.Enter(&DrawTimingCore::Frame::setup, now);
+            total += timer.frame.Total();
+            peak.Note(timer.frame);
             ++calls;
             if (last.time_since_epoch().count() == 0) last = now;
             if (now - last < std::chrono::seconds(2)) return;
-            if (kVerboseRender || worst >= kSlowLiveFrameMs) {
-                SKSE::log::info("{}: {} draws in 2s, avg {:.2f}ms, WORST {:.2f}ms", tag, calls,
-                                total / calls, worst);
+            const auto& w = peak.worst;
+            if (kVerboseRender || w.Total() >= kSlowLiveFrameMs) {
+                SKSE::log::info("{}: {} draws in {:.2f}s, avg {:.2f}ms, WORST {:.2f}ms (view={}, form={:08X}, "
+                                "setup {:.2f}, passes {:.2f}, stills {:.2f}, neural {:.2f}, publish {:.2f} ms)",
+                                tag, calls, std::chrono::duration<double>(now - last).count(), total / calls,
+                                w.Total(), w.view, w.form, w.setup, w.passes, w.stills, w.neural, w.publish);
+            }
+            const auto& d = peak.drawing;
+            if (d.passes >= 4.0) {
+                const auto& p = d.parts;
+                SKSE::log::info("{}: slowest passes {:.2f}ms (view={}, form={:08X}, shadows {:.2f}, floor/opaque {:.2f}, "
+                                "overlays/eyes/decals {:.2f}, strands {:.2f}, blend {:.2f}, effects {:.2f} ms)",
+                                tag, d.passes, d.view, d.form, p.shadows, p.opaque, p.detail, p.strands, p.blend, p.effects);
+            }
+            const auto& n = peak.neural;
+            if (n.neural >= 4.0) {
+                const auto& t = n.nr;
+                const double measured = t.attach + t.prepare + t.flush + t.locks + t.fence + t.evaluate + t.submit + t.output;
+                SKSE::log::info("{}: slowest neural {:.2f}ms (view={}, form={:08X}, attach {:.2f}, prep {:.2f}, "
+                                "signal/flush {:.2f}, locks {:.3f}, fence poll {:.3f}, NGX {:.2f}, submit {:.2f}, "
+                                "output {:.2f}, other {:.2f} ms)",
+                                tag, n.neural, n.view, n.form, t.attach, t.prepare, t.flush, t.locks, t.fence, t.evaluate,
+                                t.submit, t.output, (std::max)(0.0, n.neural - measured));
+            }
+            if (peak.viewBusy || peak.settingsBusy || peak.fenceBusy || peak.ngxBusy || peak.queueBusy) {
+                SKSE::log::info("{}: neural busy, kept original frames (view lock {}, settings {}, fence {}, NGX {}, queue {})",
+                                tag, peak.viewBusy, peak.settingsBusy, peak.fenceBusy, peak.ngxBusy, peak.queueBusy);
+            }
+            const auto& r = peak.readback;
+            if (r.width && (kVerboseRender || r.Readback() >= 2.0)) {
+                SKSE::log::info("{}: slowest readback {:.2f}ms (view={}, form={:08X}, {}x{}, create {:.2f}, "
+                                "copy submission {:.2f}, map {:.2f}, rows {:.2f} ms)",
+                                tag, r.Readback(), r.view, r.form, r.width, r.height, r.create, r.copy, r.map, r.rows);
             }
             *this = LiveDrawAcc{};
             last  = now;
@@ -23277,7 +23501,8 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     // phase on the main thread: a post from here (a carrier hide, a status event) goes through PresentHandoff, as one
     // from Magelight's Present does; the draw catches its own faults, so the scope always unwinds.
     template <class Carrier, class Draw, class OnFault>
-    static void DrawCarrierFrame(bool viewActive, const char* tag, Draw draw, OnFault onFault)
+    static void DrawCarrierFrame(bool viewActive, const char* tag, Draw draw, OnFault onFault,
+                                 std::uint32_t view = 0, RE::FormID fid = 0)
     {
         Phantasm::PresentHandoff::Scope renderScope;
         if (!viewActive) {
@@ -23291,15 +23516,15 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         if (!EngineD3D(device, context)) return;
         LiveD3DStateBackup saved(context);
         static LiveDrawAcc s_acc;
-        const auto         t0 = std::chrono::steady_clock::now();
-        if (!RunGuarded([&]() { draw(device, context, saved); })) {
+        DrawTimingCore::Timer timer{ { view, fid } };
+        if (!RunGuarded([&]() { draw(device, context, saved, timer); })) {
             SKSE::log::error("{}: frame faulted — live view disabled", tag);
             onFault();
             return;
         }
         static std::atomic<bool> s_logged{ false };
         if (!s_logged.exchange(true)) SKSE::log::info("{}: first frame drawn", tag);
-        s_acc.Note(tag, t0);
+        s_acc.Note(tag, timer);
     }
 
     // The actor view runs for as long as a client holds it, in play as in a menu: the client ends it before it
@@ -23372,7 +23597,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             {
                 Scope            scope(*v);
                 const RE::FormID fid = v->live.fid;
-                DrawCarrierFrame<Carrier>(true, tag, draw, [&]() { onFault(fid); });
+                DrawCarrierFrame<Carrier>(true, tag, draw, [&]() { onFault(fid); }, img.view, fid);
             }
             const auto   d1 = std::chrono::steady_clock::now();
             const double ms = std::chrono::duration<double, std::milli>(d1 - d0).count();
@@ -23398,9 +23623,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         static std::uint32_t s_lastServed = 0;
         DrawCarrierTurns<ActorCarrierMenu, ActorViewScope>(
             drawing, s_lastServed, "MannequinRenderer/live",
-            [](ID3D11Device* device, ID3D11DeviceContext* context, LiveD3DStateBackup& saved) {
+            [](ID3D11Device* device, ID3D11DeviceContext* context, LiveD3DStateBackup& saved,
+               DrawTimingCore::Timer& timer) {
                 NoteLiveStep(kStepCarrier, "the carrier menu runs (actor view {})", true);
-                DrawActorLiveFrame(device, context, saved);
+                DrawActorLiveFrame(device, context, saved, timer);
             },
             [](RE::FormID fid) {
                 if (s_portrait.active && ActorImg().view == 0) {

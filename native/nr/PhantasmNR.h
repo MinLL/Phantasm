@@ -3,14 +3,15 @@
 // NR's work: NVIDIA DLSS NR (NGX feature 18) through NVIDIA's loader, the graphics driver's NGX core (loaded here and
 // called by export name, Ngx.h: nothing of NVIDIA's is built in), on a Vulkan device of its own on the game's GPU
 // (NR is a Vulkan feature). The loader takes only an NVIDIA-signed nvngx_dlssnr.dll; a copy it refuses is loaded and
-// called directly when PhantasmNR_FlagUnsigned allows, and so is a library under any other file name, which the
-// loader cannot find. PhantasmNR.cpp is built into PhantasmNRInProc.dll, which Phantasm.dll loads into the game
-// (NeuralInProc) only when Phantasm.ini turns NR on.
+// called directly (an unsigned one only when PhantasmNR_FlagUnsigned allows), and so is a library under any other
+// file name, which the loader cannot find. PhantasmNR.cpp is built into PhantasmNRInProc.dll, which Phantasm.dll
+// loads into the game (NeuralInProc) only when Phantasm.ini turns NR on.
 //
 // Threads: Start, Process, Trim, LiveAttach, LiveDetach and Shutdown come from one thread (Phantasm's NR worker);
-// LiveEvaluate from another (the game's render thread), only between a LiveAttach that succeeded and the next
+// LiveTryEvaluate from another (the game's render thread), only between a LiveAttach that succeeded and the next
 // LiveDetach.
 
+#include "../src/core/LiveNeuralCore.h"
 #include <cstdint>
 
 extern "C"
@@ -32,7 +33,8 @@ extern "C"
     /// Start's flags.
     enum : std::uint32_t
     {
-        PhantasmNR_FlagUnsigned = 1u,   // a copy NVIDIA's loader refuses may be loaded and called directly
+        // An unsigned copy may be loaded and called directly (a signed one the loader refuses always is).
+        PhantasmNR_FlagUnsigned = 1u,
         // No implicit Vulkan layer (another program's overlay or capture hook, a global ReShade) is loaded with NR's
         // Vulkan instance, and Start fails on a Vulkan loader too old to leave them out: a layer would start inside
         // the game.
@@ -44,7 +46,8 @@ extern "C"
     {
         PhantasmNR_HowLoader       = 1u,   // NVIDIA's loader took the copy (signed)
         PhantasmNR_HowDirect       = 2u,   // the copy was loaded directly (unsigned)
-        PhantasmNR_HowDirectSigned = 3u,   // an NVIDIA-signed copy under another file name was loaded directly
+        // An NVIDIA-signed copy was loaded directly: one under another file name, or one the loader refused.
+        PhantasmNR_HowDirectSigned = 3u,
     };
 
     /// Starts Vulkan and NGX on the GPU with this adapter LUID (both 0: the first NVIDIA GPU) and gets NR running from
@@ -69,11 +72,15 @@ extern "C"
     typedef int (*PhantasmNR_LiveAttachFn)(std::uint32_t width, std::uint32_t height, void* colorIn, void* depthIn,
                                            void* colorOut, void* fence, char* error, std::uint32_t errorCap);
 
+    // Private paired-DLL entry point. A distinct export keeps a mixed install from calling the wrong signature.
+    using PhantasmNR_LiveTiming = Phantasm::LiveNeuralCore::Timing;
+
     /// Queues NR over the attached colour into the attached output on the GPU: it starts once the fence reaches
     /// waitValue and sets the fence to signalValue when done. Never waits on the GPU. reset: the frame does not follow
-    /// the last one (no history). 1 when queued; 0 (nothing queued, the fence untouched) otherwise.
-    typedef int (*PhantasmNR_LiveEvaluateFn)(std::uint64_t waitValue, std::uint64_t signalValue, int reset,
-                                             const PhantasmNR_Settings* settings, char* error, std::uint32_t errorCap);
+    /// the last one (no history). Only Queued promises a signal. Busy leaves NR attached for a later frame.
+    typedef int (*PhantasmNR_LiveTryEvaluateFn)(std::uint64_t waitValue, std::uint64_t signalValue, int reset,
+                                                const PhantasmNR_Settings* settings, PhantasmNR_LiveTiming* timing,
+                                                char* error, std::uint32_t errorCap);
 
     /// Lets the live view's objects go, once the GPU is done with them.
     typedef void (*PhantasmNR_LiveDetachFn)();
@@ -89,8 +96,9 @@ extern "C"
     void PhantasmNR_Trim();
     int  PhantasmNR_LiveAttach(std::uint32_t width, std::uint32_t height, void* colorIn, void* depthIn, void* colorOut,
                                void* fence, char* error, std::uint32_t errorCap);
-    int  PhantasmNR_LiveEvaluate(std::uint64_t waitValue, std::uint64_t signalValue, int reset,
-                                 const PhantasmNR_Settings* settings, char* error, std::uint32_t errorCap);
+    int  PhantasmNR_LiveTryEvaluate(std::uint64_t waitValue, std::uint64_t signalValue, int reset,
+                                    const PhantasmNR_Settings* settings, PhantasmNR_LiveTiming* timing,
+                                    char* error, std::uint32_t errorCap);
     void PhantasmNR_LiveDetach();
     void PhantasmNR_Shutdown();
 }

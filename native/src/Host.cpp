@@ -10,6 +10,7 @@
 #include "MannequinRenderer.h"
 #include "NeuralStills.h"
 #include "PresentHandoff.h"
+#include "StillCompletionCore.h"
 #include "StillShotCore.h"
 #include "ViewRegistryCore.h"
 
@@ -48,6 +49,7 @@ namespace Phantasm::Host
 
         // The registry and the callbacks: any thread, under g_mx. Never held while a client's callback runs or while
         // the renderer is called.
+        bool                                   g_dataLoaded = false;
         std::mutex                             g_mx;
         VRC::Registry                          g_reg;
         std::unordered_map<ClientId, Callback> g_callbacks;
@@ -78,10 +80,9 @@ namespace Phantasm::Host
         };
         std::vector<PendingQuery> g_queries;
 
-        // The shot still (Cutout, Portrait or an item's) the renderer is shooting (RequestStill, RequestStillHinted,
-        // RequestItemStill; CancelStill ends it): its request and client, 0 when none.
+        // One capture at a time. A finished capture may still be waiting for NR or its delivery task.
         std::uint32_t g_cutoutRequest = 0;
-        ClientId      g_cutoutClient  = 0;
+        StillCompletionCore::Pending<MannequinRenderer::PortraitDone> g_pendingShots;
 
         // A shot asked for while another runs, waiting its turn (oldest first). Game thread only (Post tasks).
         struct QueuedShot
@@ -548,18 +549,32 @@ namespace Phantasm::Host
         }
     }
 
+    void OnDataLoaded()
+    {
+        {
+            std::lock_guard lock(g_mx);
+            g_dataLoaded = true;
+            if (g_callbacks.empty()) return;
+        }
+        MannequinRenderer::PrewarmLiveShaders();
+    }
+
     Result RegisterClient(const char* name, EventFn onEvent, void* user, ClientId* out)
     {
         if (!out) return Result::BadArgument;
         *out = 0;
         if (!name || !onEvent) return Result::BadArgument;
-        std::lock_guard lock(g_mx);
-        const Result r = g_reg.RegisterClient(name, *out);
-        if (r == Result::Ok) {
+        bool warm = false;
+        {
+            std::lock_guard lock(g_mx);
+            const Result r = g_reg.RegisterClient(name, *out);
+            if (r != Result::Ok) return r;
+            warm = g_dataLoaded && g_callbacks.empty();
             g_callbacks[*out] = { onEvent, user };
-            SKSE::log::info("Phantasm: client '{}' registered as {}", name, *out);
         }
-        return r;
+        if (warm) Post([] { MannequinRenderer::PrewarmLiveShaders(); });
+        SKSE::log::info("Phantasm: client '{}' registered as {}", name, *out);
+        return Result::Ok;
     }
 
     Result ReleaseClient(ClientId client)
@@ -573,6 +588,7 @@ namespace Phantasm::Host
         }
         SKSE::log::info("Phantasm: client {} released ({} views)", client, ended.size());
         Post([ended = std::move(ended), client]() {
+            g_pendingShots.Release(client);
             // Its waiting shots go too, unanswered (it hears nothing more), so they hold no place in the queue.
             std::erase_if(g_shotQueue, [client](const QueuedShot& q) { return q.client == client; });
             for (const auto& v : ended) {
@@ -705,26 +721,35 @@ namespace Phantasm::Host
         // The shot's outcome wrapper: frees the shot slot, notes a GPU refusal, fits the picture, answers, then starts
         // the next queued shot (a following shot of the same actor reuses the view the renderer kept up). An actor's
         // shot (`actor`) goes through NeuralStills first when it is on, at the size it was drawn, and is answered
-        // from a later task; the next shot does not wait for it.
-        std::function<void(bool, MannequinRenderer::PortraitShot, std::string)> ShotAnswer(
-            std::function<void(bool, MannequinRenderer::PortraitShot, std::string)> answer, std::uint32_t width,
-            std::uint32_t height, std::uint32_t id, bool actor)
+        // from a later task. Further actor captures wait once the neural slots are full.
+        MannequinRenderer::PortraitDone ShotAnswer(std::uint32_t width, std::uint32_t height, std::uint32_t id, bool actor)
         {
-            return [answer = std::move(answer), width, height, id, actor](bool ok, MannequinRenderer::PortraitShot s, std::string w) {
-                if (g_cutoutRequest == id) g_cutoutRequest = 0, g_cutoutClient = 0;
+            return [width, height, id, actor](bool ok, MannequinRenderer::PortraitShot s, std::string w) {
+                if (g_cutoutRequest != id) return;
+                g_cutoutRequest = 0;
                 if (!ok && w == "gpu-unavailable" && !MannequinRenderer::GetSingleton()->IsLiveGpuFailedForGood()) {
                     g_gpuHold.Note(std::chrono::steady_clock::now(), LiveViewLifecycleCore::kGpuRetryDelay);
                 }
-                if (ok && actor && NeuralStills::Enabled()) {
-                    NeuralStills::Submit(std::move(s), [answer, width, height](MannequinRenderer::PortraitShot done) {
-                        MannequinRenderer::FitShot(done, width, height);   // CPU only: safe on the NR worker
-                        Post([answer, done = std::move(done)]() mutable { answer(true, std::move(done), {}); });
+                if (ok && actor && NeuralStills::Enabled() && g_pendingShots.Contains(id)) {
+                    const auto lifetime = g_pendingShots.BeginNeural(id);
+                    NeuralStills::Submit(std::move(s), lifetime, [id, width, height](MannequinRenderer::PortraitShot done) {
+                        try {
+                            if (!done.rgba.empty()) MannequinRenderer::FitShot(done, width, height);
+                        } catch (...) {
+                            done = {};
+                        }
+                        Post([id, done = std::move(done)]() mutable {
+                            if (auto answer = g_pendingShots.FinishNeural(id)) {
+                                const bool ready = !done.rgba.empty();
+                                answer(ready, std::move(done), ready ? "" : "read-failed");
+                            }
+                            StartNextShot();
+                        });
                     });
-                    StartNextShot();
-                    return;
+                } else if (auto answer = g_pendingShots.Take(id)) {
+                    if (ok) MannequinRenderer::FitShot(s, width, height);
+                    answer(ok, std::move(s), ok ? std::string{} : CutoutReason(w));
                 }
-                if (ok) MannequinRenderer::FitShot(s, width, height);
-                answer(ok, std::move(s), ok ? std::string{} : CutoutReason(w));
                 StartNextShot();
             };
         }
@@ -765,7 +790,7 @@ namespace Phantasm::Host
         {
             if (!KnownClient(q.client)) return false;   // released since: nobody hears the answer
             auto*       r       = MannequinRenderer::GetSingleton();
-            const auto  answer  = ShotAnswer(q.answer, q.width, q.height, q.id, !q.item);
+            const auto  answer  = ShotAnswer(q.width, q.height, q.id, !q.item);
             const char* why     = nullptr;
             bool        started = false;
             if (q.item) {
@@ -790,7 +815,7 @@ namespace Phantasm::Host
                 q.answer(false, {}, why);
                 return false;
             }
-            g_cutoutClient = q.client;
+            g_pendingShots.Start(q.id, q.client, std::move(q.answer));
             const auto key = ShotKeyOf(q);
             g_lastShotRun  = key == g_lastShotKey ? g_lastShotRun + 1 : 1;
             g_lastShotKey  = key;
@@ -805,9 +830,15 @@ namespace Phantasm::Host
                 std::vector<StillShotCore::ShotKey> keys;
                 keys.reserve(g_shotQueue.size());
                 for (const auto& w : g_shotQueue) keys.push_back(ShotKeyOf(w));
-                const auto at = static_cast<std::ptrdiff_t>(StillShotCore::NextShotIndex(keys, g_lastShotKey, g_lastShotRun));
-                QueuedShot q  = std::move(g_shotQueue[static_cast<std::size_t>(at)]);
-                g_shotQueue.erase(g_shotQueue.begin() + at);
+                auto at = g_shotQueue.begin() +
+                          static_cast<std::ptrdiff_t>(StillShotCore::NextShotIndex(keys, g_lastShotKey, g_lastShotRun));
+                if (g_pendingShots.Full() && !at->item) {
+                    // Delay before capture, while the queue holds only small request records. Items never need NR.
+                    at = std::find_if(g_shotQueue.begin(), g_shotQueue.end(), [](const QueuedShot& q) { return q.item; });
+                    if (at == g_shotQueue.end()) return;
+                }
+                QueuedShot q = std::move(*at);
+                g_shotQueue.erase(at);
                 StartShot(q);
             }
         }
@@ -815,7 +846,7 @@ namespace Phantasm::Host
         // A new shot starts now, or waits behind the one running. Game thread.
         void QueueShot(QueuedShot q)
         {
-            if (!g_cutoutRequest) {
+            if (!g_cutoutRequest && (q.item || !g_pendingShots.Full())) {
                 StartShot(q);
                 return;
             }
@@ -899,8 +930,11 @@ namespace Phantasm::Host
                 answer(false, {}, "cancelled");
                 return;
             }
-            if (g_cutoutRequest != requestId || g_cutoutClient != client) return;   // answered already, or not theirs
-            MannequinRenderer::GetSingleton()->PortraitCancel();
+            if (auto answer = g_pendingShots.Cancel(requestId, client)) {
+                // PortraitCancel posts ShotAnswer, which frees the slot. A late worker result has no answer left.
+                if (g_cutoutRequest == requestId) MannequinRenderer::GetSingleton()->PortraitCancel();
+                answer(false, {}, "cancelled");
+            }
         });
         return Result::Ok;
     }
@@ -1052,6 +1086,7 @@ namespace Phantasm::Host
             g_shotQueue.clear();
             g_lastShotKey = {};
             g_lastShotRun = 0;
+            g_pendingShots.CancelAll([](auto& answer) { answer(false, {}, "cancelled"); });
             for (auto& q : waiting) q.answer(false, {}, "cancelled");
             ItemRenderer::GetSingleton()->ResetTransientState();
             MannequinRenderer::GetSingleton()->LiveEnd();

@@ -1148,8 +1148,9 @@ namespace Phantasm::MannequinPhysicsCore
         return true;
     }
 
-    /// The tip spring an SMP-simulated bone swings on: its constraint's reach, the rest ours (the view has no
-    /// gravity or collision, so the pull back to the pose stands in for both), damped harder as SMP damps it.
+    /// The tip spring an SMP-simulated bone swings on: its constraint's reach, the rest ours (the pull back to the
+    /// pose stands in for SMP's stiffness; MannequinCollisionCore adds the body and gravity), damped harder as SMP
+    /// damps it.
     inline MannequinSpringCore::SpringParams SmpSpringParams(const SmpBone& b)
     {
         const float cone = std::clamp(b.cone < 0.0f ? kSmpUnconstrainedCone : b.cone, 0.03f, 1.0f);

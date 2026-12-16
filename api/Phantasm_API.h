@@ -187,6 +187,8 @@ namespace PHANTASM_API
         /// picture is shown at, in device pixels (CSS px x devicePixelRatio); the renderer supersamples on its own. A
         /// side under 4 is accepted and drawn at 4 (the page scales it down); zero is BadArgument. actorFormId 0x14
         /// is the player.
+        /// Since 1.3.3 a busy neural renderer can leave a frame as drawn and retry on a later turn.
+        /// The view stays open and uses the same image key.
         Result (*OpenView)(ClientId client, const char* slot, std::uint32_t actorFormId, std::uint32_t width,
                            std::uint32_t height, Framing framing, ViewId* out);
         /// Close the view before the page showing it goes away.
@@ -221,6 +223,8 @@ namespace PHANTASM_API
         /// wait); a shot whose frames stop coming answers "timed-out" after about 10 s. Portrait: the same shot of their head and shoulders (a build whose `size`
         /// does not cover RequestStillHinted answers it Unsupported). A shot scaled below its own size is averaged
         /// in sRGB, which darkens soft edges: ask for a large size and scale it yourself in linear light.
+        /// Since 1.3.2 GPU copies complete on later render turns. When three actor images await neural delivery,
+        /// further Cutout and Portrait requests wait in the shot queue before capture.
         Result (*RequestStill)(ClientId client, std::uint32_t actorFormId, std::uint32_t width, std::uint32_t height,
                                Framing framing, StillFn done, void* user, std::uint32_t* requestId);
 
@@ -249,7 +253,8 @@ namespace PHANTASM_API
                                std::uint32_t height, ViewId* out);
         /// Ends the client's Cutout, Portrait or item still `requestId` if it is still running: its done is called
         /// with "cancelled". Ok, and nothing happens, for a request already answered or another client's. Added after
-        /// Interface1's first build: check `size` first.
+        /// Interface1's first build: check `size` first. Since 1.3.1 cancellation covers neural processing too.
+        /// On the game thread the first of delivery and cancellation consumes the answer.
         Result (*CancelStill)(ClientId client, std::uint32_t requestId);
 
         /// RequestStill with still hints: "key=value" pairs separated by ';' (keys any case). Like view hints they are

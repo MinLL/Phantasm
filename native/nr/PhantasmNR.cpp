@@ -2,8 +2,7 @@
 // the graphics driver, or through the feature library's own entry points when that loader does not take the copy
 // (see PhantasmNR.h). Both are libraries on the player's machine, loaded here and called by their export names
 // (Ngx.h): no code of NVIDIA's is built in. Stills run for Phantasm's NR worker and wait on their own fence; a live
-// view's frames are queued for the render thread and never wait. The queue and NGX are each behind a lock (Vulkan
-// queues and NGX calls are not free-threaded); neither lock is held across a wait.
+// view's frames use a ring of command buffers. The queue and NGX each have their own lock.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -18,6 +17,7 @@
 #include <wintrust.h>
 
 #include "NeuralLayerCore.h"
+#include "StillFenceCore.h"
 #include "Ngx.h"
 #include "PhantasmNR.h"
 
@@ -29,6 +29,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+namespace LN = Phantasm::LiveNeuralCore;
 
 namespace
 {
@@ -287,31 +289,39 @@ namespace
                              0, nullptr, 1, &b);
     }
 
-    void Begin(VkCommandBuffer cmd)
+    namespace SF = Phantasm::StillFenceCore;
+    SF::Fence g_stillFence;   // worker only
+
+    SF::Result FenceResult(VkResult r)
     {
-        vkResetCommandBuffer(cmd, 0);
-        VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi);
+        if (r == VK_ERROR_DEVICE_LOST) return SF::Result::DeviceLost;
+        return r == VK_SUCCESS ? SF::Result::Ok : SF::Result::Failed;
     }
 
-    // Submits cmd and waits for it on fence, the queue lock held only for the submit.
-    bool SubmitAndWait(VkCommandBuffer cmd, VkFence fence)
+    bool Begin(VkCommandBuffer cmd)
     {
-        vkEndCommandBuffer(cmd);
+        if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) return false;
+        VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        return vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS;
+    }
+
+    bool SubmitAndWait(VkCommandBuffer cmd, VkFence fence, SF::Fence& state, std::uint64_t timeoutNs)
+    {
+        if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
         VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
         si.commandBufferCount = 1;
         si.pCommandBuffers    = &cmd;
-        vkResetFences(g_dev, 1, &fence);
-        {
+        return state.Run([&] {
+            const VkResult reset = vkResetFences(g_dev, 1, &fence);
+            if (reset != VK_SUCCESS) return FenceResult(reset);
             std::lock_guard lock(g_queueMx);
-            if (vkQueueSubmit(g_queue, 1, &si, fence) != VK_SUCCESS) return false;
-        }
-        return vkWaitForFences(g_dev, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+            return FenceResult(vkQueueSubmit(g_queue, 1, &si, fence));
+        }, [&] { return FenceResult(vkWaitForFences(g_dev, 1, &fence, VK_TRUE, timeoutNs)); });
     }
 
-    void Begin() { Begin(g_cmd); }
-    bool Submit() { return SubmitAndWait(g_cmd, g_fence); }
+    // Timeout leaves the images and command buffer parked until the worker observes completion.
+    bool Submit() { return SubmitAndWait(g_cmd, g_fence, g_stillFence, 10'000'000'000ull); }
 
     void SetSubrects(Ngx::Parameter* q, std::uint32_t w, std::uint32_t h)
     {
@@ -422,8 +432,9 @@ namespace
     // ---- a copy NVIDIA's loader does not take ------------------------------------------------------------------
 
     // The feature library's own Vulkan entry points, the ones NVIDIA's loader calls. An unsigned copy (a community
-    // build for an older GPU, a pre-release one) is refused by that loader, and one under another file name is never
-    // found by it, so it is loaded and called here. The library asks Windows for the file name of the module calling
+    // build for an older GPU, a pre-release one) is refused by that loader, a signed one too once another library in
+    // the process was started without it, and one under another file name is never found by it, so it is loaded and
+    // called here. The library asks Windows for the file name of the module calling
     // it and takes only NVIDIA's loader: its imports of GetModuleFileName are pointed at CallerNameW / CallerNameA
     // while it is loaded. Parameter blocks stay the loader's (Core::allocateParameters), which runs without the
     // feature.
@@ -512,8 +523,8 @@ namespace
     }
 
     // True when Windows finds a valid signature in the file. Such a copy is NVIDIA's own: under NVIDIA's file name it
-    // runs through NVIDIA's loader or not at all, since that loader refusing it means it was not built for this GPU or
-    // driver.
+    // runs through NVIDIA's loader first. The loader also refuses one built for this GPU once another library in the
+    // process was loaded directly (a mod's own NR, such as Open Shaders'), so a refused copy is then loaded directly.
     bool IsSigned(const std::wstring& file)
     {
         WINTRUST_FILE_INFO fi{};
@@ -643,9 +654,9 @@ namespace
         return r;
     }
 
-    Ngx::Result Evaluate(VkCommandBuffer cmd, Ngx::Handle* feature, Ngx::Parameter* q)
+    // Both paths own g_ngxMx. Only the worker may wait to acquire it.
+    Ngx::Result EvaluateLocked(VkCommandBuffer cmd, Ngx::Handle* feature, Ngx::Parameter* q)
     {
-        std::lock_guard lock(g_ngxMx);
         if (!g_direct.started) return g_core.evaluate(cmd, feature, q, nullptr);
         return g_direct.faulted ? Ngx::kFail : g_direct.evaluate(cmd, feature, q, nullptr);
     }
@@ -671,7 +682,9 @@ namespace
 
         void Release()
         {
-            if (g_fence) vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, UINT64_MAX);
+            // A failed wait leaves ownership uncertain. Poll before trim or reuse. Never wait on a refused submit.
+            g_stillFence.Finish([] { return FenceResult(vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, 0)); });
+            if (g_stillFence.Pending()) return;
             ReleaseFeature(feature);
             color.Release();
             output.Release();
@@ -711,6 +724,11 @@ namespace
 
     bool BuildSized(std::uint32_t w, std::uint32_t h, char* error, std::uint32_t cap)
     {
+        if (g_stillFence.Pending()) g_sized.Release();
+        if (!g_stillFence.Ready()) {
+            SetError(error, cap, g_stillFence.Pending() ? "previous image is in flight" : "Vulkan device lost");
+            return false;
+        }
         if (g_sized.feature && g_sized.w == w && g_sized.h == h) return true;
         g_sized.Release();
         if (!MakeImage(g_sized.color, VK_FORMAT_R16G16B16A16_SFLOAT, w, h) ||
@@ -721,7 +739,11 @@ namespace
             g_sized.Release();
             return false;
         }
-        Begin();
+        if (!Begin(g_cmd)) {
+            SetError(error, cap, "could not start image setup");
+            g_sized.Release();
+            return false;
+        }
         for (Img* im : { &g_sized.color, &g_sized.output, &g_sized.depth, &g_sized.motion }) {
             Barrier(g_cmd, im->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         }
@@ -737,12 +759,16 @@ namespace
             g_sized.Release();
             return false;
         }
-        Begin();
+        if (!Begin(g_cmd)) {
+            SetError(error, cap, "could not start feature setup");
+            g_sized.Release();
+            return false;
+        }
         const Ngx::Result r = CreateFeature(g_cmd, g_params, w, h, &g_sized.feature);
         const bool submitted = Submit();
         if (Ngx::Failed(r) || !g_sized.feature || !submitted) {
             SetError(error, cap, "NR feature for %ux%u: 0x%08X", w, h, unsigned(r));
-            g_sized.feature = nullptr;
+            if (Ngx::Failed(r)) g_sized.feature = nullptr;
             g_sized.Release();
             return false;
         }
@@ -767,11 +793,12 @@ namespace
         VkCommandBuffer      cmd[kLiveRing]{};
         VkFence              done[kLiveRing]{};
         int                  next = 0;
+        LN::FenceTimeout     timeout;
         Ngx::Parameter* params  = nullptr;
         Ngx::Handle*    feature = nullptr;
         Ngx::Resource res[4]{};   // colour, output, depth, motion
     } g_live;
-    std::mutex g_liveMx;   // LiveEvaluate (render thread) against LiveAttach / LiveDetach (worker)
+    std::mutex g_liveMx;   // LiveTryEvaluate (render thread) against LiveAttach / LiveDetach (worker)
 
     void ReleaseLive()
     {
@@ -803,6 +830,8 @@ namespace
             std::lock_guard lock(g_liveMx);
             if (g_dev) ReleaseLive();
         }
+        // ReleaseLive drained the shared queue before device teardown.
+        g_stillFence = {};
         g_sized.Release();
         if (g_params) g_core.destroyParameters(g_params);
         g_params = nullptr;
@@ -1083,20 +1112,28 @@ extern "C" int PhantasmNR_Start(const wchar_t* libraryFile, const wchar_t* dataF
         if (caps) g_core.destroyParameters(caps);
     }
     if (!available) {
-        // NVIDIA's loader takes only an NVIDIA-signed library built for this GPU, under its own name.
+        // NVIDIA's loader takes only an NVIDIA-signed library built for this GPU, under its own name, and not even that
+        // once another library in the process was started without it (IsSigned).
         const bool there   = ::GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES;
         const bool nvidias = there && IsSigned(file);
         bool       ok      = false;
         if (!there) {
             SetError(error, errorCap, "the library file is not there");
-        } else if (standard && nvidias) {
-            SetError(error, errorCap, "NVIDIA's loader does not run this signed nvngx_dlssnr.dll here (a copy made for "
-                                      "another GPU, or a driver too old for it)");
         } else if (!nvidias && !(flags & PhantasmNR_FlagUnsigned)) {
             SetError(error, errorCap, "the library is unsigned, and unsigned copies are turned off");
         } else {
+            if (standard && nvidias) {
+                Log("NVIDIA's loader does not run this signed copy here (another mod started its own copy without that "
+                    "loader, a copy made for another GPU or a driver too old for it): loading it directly");
+            }
             ok               = StartDirect(file, dataFolder, error, errorCap);
             g_direct.nvidias = ok && nvidias;
+            if (!ok && standard && nvidias) {
+                char why[256];
+                std::snprintf(why, sizeof(why), "%s", error && errorCap ? error : "");
+                SetError(error, errorCap, "NVIDIA's loader does not run this signed copy here, and loading it directly "
+                                          "failed too: %s", why);
+            }
         }
         if (!ok) {
             Teardown();
@@ -1127,6 +1164,11 @@ extern "C" int PhantasmNR_Process(const std::uint8_t* rgbaIn, const float* depth
         return 0;
     }
     if (!BuildSized(width, height, error, errorCap)) return 0;
+    const auto beginStill = [&]() {
+        if (Begin(g_cmd)) return true;
+        SetError(error, errorCap, "could not begin the still command buffer");
+        return false;
+    };
 
     const std::size_t n      = std::size_t(width) * height;
     auto*             colour = static_cast<std::uint16_t*>(g_sized.upload.map);
@@ -1137,7 +1179,7 @@ extern "C" int PhantasmNR_Process(const std::uint8_t* rgbaIn, const float* depth
     auto* depthUp = reinterpret_cast<float*>(static_cast<std::uint8_t*>(g_sized.upload.map) + n * 8);
     for (std::size_t i = 0; i < n; ++i) depthUp[i] = depth ? depth[i] : 1.0f;
 
-    Begin();
+    if (!beginStill()) return 0;
     Barrier(g_cmd, g_sized.color.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     Barrier(g_cmd, g_sized.depth.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy bc{};
@@ -1172,15 +1214,19 @@ extern "C" int PhantasmNR_Process(const std::uint8_t* rgbaIn, const float* depth
         SetSubrects(q, width, height);
         // A still: the same frame, no motion; the first pass starts a fresh history.
         SetEffect(q, *settings, p == 0);
-        Begin();
-        const Ngx::Result r = Evaluate(g_cmd, g_sized.feature, q);
+        if (!beginStill()) return 0;
+        Ngx::Result r;
+        {
+            std::lock_guard lock(g_ngxMx);
+            r = EvaluateLocked(g_cmd, g_sized.feature, q);
+        }
         if (!Submit() || Ngx::Failed(r)) {
             SetError(error, errorCap, "NR evaluation failed (0x%08X)", unsigned(r));
             return 0;
         }
     }
 
-    Begin();
+    if (!beginStill()) return 0;
     Barrier(g_cmd, g_sized.output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy dc{};
     dc.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
@@ -1264,7 +1310,7 @@ extern "C" int PhantasmNR_LiveAttach(std::uint32_t width, std::uint32_t height, 
 
     // First use: every image to GENERAL (the game has written nothing yet), the motion image zeroed, the feature made.
     VkCommandBuffer cmd = g_live.cmd[0];
-    Begin(cmd);
+    if (!Begin(cmd)) return fail("could not start live image setup");
     for (Img* im : { &g_live.color, &g_live.depth, &g_live.output, &g_live.motion }) {
         Barrier(cmd, im->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     }
@@ -1272,8 +1318,9 @@ extern "C" int PhantasmNR_LiveAttach(std::uint32_t width, std::uint32_t height, 
     const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     vkCmdClearColorImage(cmd, g_live.motion.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
     const Ngx::Result r = CreateFeature(cmd, g_live.params, width, height, &g_live.feature);
-    if (!SubmitAndWait(cmd, g_live.done[0]) || Ngx::Failed(r) || !g_live.feature) {
-        g_live.feature = nullptr;
+    SF::Fence setup;
+    if (!SubmitAndWait(cmd, g_live.done[0], setup, UINT64_MAX) || Ngx::Failed(r) || !g_live.feature) {
+        if (Ngx::Failed(r)) g_live.feature = nullptr;
         SetError(error, errorCap, "NR feature for %ux%u: 0x%08X", width, height, unsigned(r));
         ReleaseLive();
         return 0;
@@ -1290,26 +1337,17 @@ extern "C" int PhantasmNR_LiveAttach(std::uint32_t width, std::uint32_t height, 
     return 1;
 }
 
-extern "C" int PhantasmNR_LiveEvaluate(std::uint64_t waitValue, std::uint64_t signalValue, int reset,
-                                                             const PhantasmNR_Settings* settings, char* error,
-                                                             std::uint32_t errorCap)
+// Called only with all three locks held and a completed slot. Busy exits happen before this point.
+static bool SubmitLive(std::uint64_t waitValue, std::uint64_t signalValue, int reset,
+                       const PhantasmNR_Settings& settings, LN::Timing& timing, char* error, std::uint32_t errorCap)
 {
-    std::lock_guard lock(g_liveMx);
-    if (!g_live.ready || !settings || settings->size < sizeof(PhantasmNR_Settings)) {
-        SetError(error, errorCap, "no live view attached");
-        return 0;
+    const int slot = g_live.next;
+    const VkFence done = g_live.done[slot];
+    const VkCommandBuffer cmd = g_live.cmd[slot];
+    if (!Begin(cmd)) {
+        SetError(error, errorCap, "could not start a live frame");
+        return false;
     }
-    const int       slot = g_live.next;
-    VkFence         done = g_live.done[slot];
-    VkCommandBuffer cmd  = g_live.cmd[slot];
-    // Three frames back: long finished unless the GPU is far behind, and then waiting is what keeps up.
-    if (vkWaitForFences(g_dev, 1, &done, VK_TRUE, 2'000'000'000ull) != VK_SUCCESS) {
-        SetError(error, errorCap, "an earlier live frame never finished");
-        return 0;
-    }
-    g_live.next = (slot + 1) % kLiveRing;
-
-    Begin(cmd);
     // The game's textures come from D3D11: acquired from outside the queue family, the output released back to it.
     Barrier(cmd, g_live.color.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_EXTERNAL, g_family);
     Barrier(cmd, g_live.depth.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_EXTERNAL, g_family);
@@ -1320,13 +1358,18 @@ extern "C" int PhantasmNR_LiveEvaluate(std::uint64_t waitValue, std::uint64_t si
     q->Set(Ngx::Name::kDepth, static_cast<void*>(&g_live.res[2]));
     q->Set(Ngx::Name::kMotion, static_cast<void*>(&g_live.res[3]));
     SetSubrects(q, g_live.w, g_live.h);
-    SetEffect(q, *settings, reset != 0);
-    const Ngx::Result r = Evaluate(cmd, g_live.feature, q);
+    SetEffect(q, settings, reset != 0);
+    const auto evaluate = LN::Clock::now();
+    const Ngx::Result r = EvaluateLocked(cmd, g_live.feature, q);
+    timing.evaluate = LN::Since(evaluate);
     Barrier(cmd, g_live.output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, g_family, VK_QUEUE_FAMILY_EXTERNAL);
-    vkEndCommandBuffer(cmd);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+        SetError(error, errorCap, "could not finish a live frame");
+        return false;
+    }
     if (Ngx::Failed(r)) {
         SetError(error, errorCap, "NR evaluation failed (0x%08X)", unsigned(r));
-        return 0;   // nothing submitted: the fence is not touched
+        return false;   // nothing submitted: the fence is not touched
     }
 
     VkTimelineSemaphoreSubmitInfo ts{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
@@ -1344,17 +1387,44 @@ extern "C" int PhantasmNR_LiveEvaluate(std::uint64_t waitValue, std::uint64_t si
     si.pCommandBuffers      = &cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores    = &g_live.fence;
-    vkResetFences(g_dev, 1, &done);
-    VkResult vr;
-    {
-        std::lock_guard q2(g_queueMx);
-        vr = vkQueueSubmit(g_queue, 1, &si, done);
+    if (vkResetFences(g_dev, 1, &done) != VK_SUCCESS) {
+        SetError(error, errorCap, "could not reset the live fence");
+        return false;
     }
+    const auto submit = LN::Clock::now();
+    const VkResult vr = vkQueueSubmit(g_queue, 1, &si, done);
+    timing.submit = LN::Since(submit);
     if (vr != VK_SUCCESS) {
         SetError(error, errorCap, "the Vulkan queue refused the frame (%d)", int(vr));
-        return 0;
+        return false;
     }
-    return 1;
+    g_live.next = (slot + 1) % kLiveRing;
+    return true;
+}
+
+extern "C" int PhantasmNR_LiveTryEvaluate(std::uint64_t waitValue, std::uint64_t signalValue, int reset,
+                                           const PhantasmNR_Settings* settings, PhantasmNR_LiveTiming* timing,
+                                           char* error, std::uint32_t errorCap)
+{
+    if (!timing || !settings || settings->size < sizeof(PhantasmNR_Settings)) {
+        SetError(error, errorCap, "invalid live frame arguments");
+        return LN::Failed;
+    }
+    return LN::TryFrame(*timing, g_liveMx, g_ngxMx, g_queueMx, [&] {
+        if (!g_live.ready) {
+            SetError(error, errorCap, "no live view attached");
+            return LN::Fence::Failed;
+        }
+        const VkResult r = vkWaitForFences(g_dev, 1, &g_live.done[g_live.next], VK_TRUE, 0);
+        if (g_live.timeout.Expired(r == VK_TIMEOUT, LN::Clock::now())) {
+            SetError(error, errorCap, "an earlier live frame never finished");
+            return LN::Fence::Failed;
+        }
+        if (r == VK_TIMEOUT) return LN::Fence::Busy;
+        if (r == VK_SUCCESS) return LN::Fence::Ready;
+        SetError(error, errorCap, "live fence check failed (%d)", int(r));
+        return LN::Fence::Failed;
+    }, [&] { return SubmitLive(waitValue, signalValue, reset, *settings, *timing, error, errorCap); });
 }
 
 extern "C" void PhantasmNR_LiveDetach()

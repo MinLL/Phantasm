@@ -323,7 +323,7 @@ namespace Phantasm::NeuralStills
                                 "intensity {:.2f}, tone {:.2f}, structure {:.2f}, skin {:.2f}; {} passes; live views {})",
                                 shown,
                                 how == PhantasmNR_HowDirect         ? "an unsigned copy, loaded directly"
-                                : how == PhantasmNR_HowDirectSigned ? "NVIDIA-signed under a name of the mod's own, loaded directly"
+                                : how == PhantasmNR_HowDirectSigned ? "NVIDIA-signed, loaded directly"
                                                                     : "NVIDIA-signed, through NVIDIA's loader",
                                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
                                 NC::ModName(g_followMod), now.model, now.intensity, now.tone, now.structure, now.skin, now.passes,
@@ -569,11 +569,19 @@ namespace Phantasm::NeuralStills
         g_cv.notify_one();
     }
 
-    void Submit(MannequinRenderer::PortraitShot shot, std::function<void(MannequinRenderer::PortraitShot)> done)
+    void Submit(MannequinRenderer::PortraitShot shot, std::weak_ptr<void> lifetime,
+                std::function<void(MannequinRenderer::PortraitShot)> done)
     {
-        Post([shot = std::move(shot), done = std::move(done)](bool started) mutable {
-            if (started) RunStill(shot);
+        Post([shot = std::move(shot), lifetime, done = std::move(done)](bool started) mutable {
+            if (started && !lifetime.expired()) {
+                try {
+                    RunStill(shot);
+                } catch (...) {
+                    SKSE::log::error("Phantasm NR: processing failed, returning the captured still");
+                }
+            }
             try {
+                if (lifetime.expired()) shot = {};
                 done(std::move(shot));
             } catch (...) {
                 SKSE::log::error("Phantasm NR: a still's answer threw");
@@ -583,10 +591,22 @@ namespace Phantasm::NeuralStills
 
     const LiveApi* Live() { return g_livePublished.load(std::memory_order_acquire); }
 
+    static PhantasmNR_Settings PackSettings(const NS::Settings& s)
+    {
+        return { sizeof(PhantasmNR_Settings), s.model, s.intensity, s.tone, s.structure, s.skin, s.passes };
+    }
+
     PhantasmNR_Settings CurrentSettings()
     {
-        std::lock_guard    lock(g_settingsMx);
-        const NS::Settings s = g_effective;
-        return PhantasmNR_Settings{ sizeof(PhantasmNR_Settings), s.model, s.intensity, s.tone, s.structure, s.skin, s.passes };
+        std::lock_guard lock(g_settingsMx);
+        return PackSettings(g_effective);
+    }
+
+    bool TryLiveSettings(PhantasmNR_Settings& settings)
+    {
+        std::unique_lock lock(g_settingsMx, std::try_to_lock);
+        if (!lock) return false;
+        settings = PackSettings(g_effective);
+        return true;
     }
 }

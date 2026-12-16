@@ -5,6 +5,6 @@ EXPORTS
     PhantasmNR_Process
     PhantasmNR_Trim
     PhantasmNR_LiveAttach
-    PhantasmNR_LiveEvaluate
+    PhantasmNR_LiveTryEvaluate
     PhantasmNR_LiveDetach
     PhantasmNR_Shutdown

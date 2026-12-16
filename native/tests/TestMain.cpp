@@ -17,6 +17,7 @@ namespace Phantasm::Tests
     void RunImageHostProbeCoreTests();
     void RunItemCollectCoreTests();
     void RunLastCaptureCoreTests();
+    void RunLiveNeuralCoreTests();
     void RunLivePhysicsCoreTests();
     void RunLiveTextureCacheCoreTests();
     void RunLiveViewBudgetCoreTests();
@@ -24,6 +25,7 @@ namespace Phantasm::Tests
     void RunLiveViewSizingCoreTests();
     void RunFreezeCoreTests();
     void RunMannequinClipCoreTests();
+    void RunMannequinCollisionCoreTests();
     void RunMembraneCoreTests();
     void RunMannequinPhysicsCoreTests();
     void RunMannequinSpringCoreTests();
@@ -41,6 +43,8 @@ namespace Phantasm::Tests
     void RunRendererMaterialCoreTests();
     void RunRestPoseCoreTests();
     void RunShaderContractCoreTests();
+    void RunStillPipelineTests();
+    void RunStillReadbackTests();
     void RunStillShotCoreTests();
     void RunViewRegistryCoreTests();
 }
@@ -59,6 +63,7 @@ int main()
     RunImageHostProbeCoreTests();
     RunItemCollectCoreTests();
     RunLastCaptureCoreTests();
+    RunLiveNeuralCoreTests();
     RunLivePhysicsCoreTests();
     RunLiveTextureCacheCoreTests();
     RunLiveViewBudgetCoreTests();
@@ -66,6 +71,7 @@ int main()
     RunLiveViewSizingCoreTests();
     RunFreezeCoreTests();
     RunMannequinClipCoreTests();
+    RunMannequinCollisionCoreTests();
     RunMembraneCoreTests();
     RunMannequinPhysicsCoreTests();
     RunMannequinSpringCoreTests();
@@ -83,6 +89,8 @@ int main()
     RunRendererMaterialCoreTests();
     RunRestPoseCoreTests();
     RunShaderContractCoreTests();
+    RunStillPipelineTests();
+    RunStillReadbackTests();
     RunStillShotCoreTests();
     RunViewRegistryCoreTests();
     std::printf("\n%d checks, %d failed\n", g_checks, g_failures);

@@ -85,6 +85,7 @@ namespace
         case SKSE::MessagingInterface::kDataLoaded:
             Phantasm::Settings::Load();
             Phantasm::MannequinRenderer::RegisterCarriers();
+            Phantasm::Host::OnDataLoaded();
             // The two settings pages, each only where its host is installed.
             Phantasm::SettingsPanel::Initialize();
             Phantasm::SettingsPage::Initialize();

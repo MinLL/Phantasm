@@ -272,12 +272,14 @@ float4 PSUp(VSOut i) : SV_Target { return float4(tColor.SampleLevel(sLinear, i.u
     bool Process(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* offscreen,
                  ID3D11ShaderResourceView* offscreenSrv, ID3D11Texture2D* depth, ID3D11Texture2D* depthCopy,
                  ID3D11ShaderResourceView* depthCopySrv, std::uint32_t offW, std::uint32_t offH, float rectW,
-                 float rectH, std::uint32_t view, std::uint32_t fid)
+                 float rectH, std::uint32_t view, std::uint32_t fid, LiveNeuralCore::Timing& timing)
     {
         if (!NeuralStills::LiveOn() || !NeuralStills::Enabled() || !device || !context || !offscreen || !offscreenSrv || !offW ||
             !offH) {
             return false;
         }
+        namespace LN = LiveNeuralCore;
+        const auto start = LN::Clock::now();
         const float scale = LiveViewSizingCore::NeuralScale(rectW, rectH, NeuralStills::LiveScale());
         // NR is on its way for this view: its frame is published as drawn and another is asked for.
         const auto pending = [view]() { return view != 0 && (g_holder.load() == view || g_next.load() == view); };
@@ -290,11 +292,16 @@ float4 PSUp(VSOut i) : SV_Target { return float4(tColor.SampleLevel(sLinear, i.u
         if (state == State::kOff) {
             if (g_detachPosted) return pending();
             Attach(device, offscreen, w, h, view, fid);
+            timing.attach = LN::Since(start);
             return g_state.load() != State::kFailed;
         }
 
         std::unique_lock lock(g_mx, std::try_to_lock);
-        if (!lock.owns_lock() || g_state.load() != State::kReady) return pending();   // the worker is letting it go
+        if (!lock) {
+            timing.Skip(LN::Blocked::View);
+            return pending();
+        }
+        if (g_state.load() != State::kReady) return pending();
         Objects& o = g_obj;
         if (o.view != view) {
             // Another view: it takes over once the attached one has ended or stopped drawing.
@@ -334,6 +341,14 @@ float4 PSUp(VSOut i) : SV_Target { return float4(tColor.SampleLevel(sLinear, i.u
         ComPtr<ID3D11DeviceContext4> context4;
         if (!api || FAILED(context->QueryInterface(IID_PPV_ARGS(&context4)))) return false;
 
+        PhantasmNR_Settings settings{};
+        if (!NeuralStills::TryLiveSettings(settings)) {
+            timing.Skip(LN::Blocked::Settings);
+            o.reset = true;
+            g_lastFrameMs = now;
+            return true;
+        }
+
         // The frame scaled into NR's input, with its depth (0 near; a missing copy reads as far).
         context->RSSetState(nullptr);
         context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
@@ -358,28 +373,44 @@ float4 PSUp(VSOut i) : SV_Target { return float4(tColor.SampleLevel(sLinear, i.u
         context->OMSetRenderTargets(0, nullptr, nullptr);
 
         // NR on its own queue between two fence values; the game's GPU waits for the second only once it is queued.
-        const std::uint64_t ready = ++o.value;
-        context4->Signal(o.fence.Get(), ready);
-        context->Flush();
-        const PhantasmNR_Settings settings = NeuralStills::CurrentSettings();
-        char                      why[512]{};
-        const auto                t0 = std::chrono::steady_clock::now();
-        if (!api->evaluate(ready, ready + 1, o.reset ? 1 : 0, &settings, why, sizeof(why))) {
-            SKSE::log::warn("Phantasm NR live: a frame was not queued: {} - live views stay as drawn", why);
+        const auto beforeSignal = LN::Clock::now();
+        timing.prepare = std::chrono::duration<double, std::milli>(beforeSignal - start).count();
+        char why[512]{};
+        const char* failure = "D3D11 input signal failed";
+        LN::Clock::time_point beforeOutput{};
+        const auto result = LN::Exchange(o.value, [&](std::uint64_t input) {
+            if (FAILED(context4->Signal(o.fence.Get(), input))) return false;
+            context->Flush();
+            timing.flush = LN::Since(beforeSignal);
+            return true;
+        }, [&](std::uint64_t input, std::uint64_t output) {
+            failure = why;
+            return api->evaluate(input, output, o.reset ? 1 : 0, &settings, &timing, why, sizeof(why));
+        }, [&](std::uint64_t output) {
+            beforeOutput = LN::Clock::now();
+            failure = "D3D11 output wait failed";
+            return SUCCEEDED(context4->Wait(o.fence.Get(), output));
+        });
+        if (result == LN::Busy) {
+            o.reset = true;
+            g_lastFrameMs = now;
+            return true;   // publish the original image and retry even if its pose is static
+        }
+        if (result != LN::Queued) {
+            Fail(failure);
             lock.unlock();
             PostDetach(State::kFailed);
             return false;
         }
-        o.value = ready + 1;
-        context4->Wait(o.fence.Get(), o.value);
         Draw(context, o.offRtv.Get(), offW, offH, g_psUp.Get(), o.outSrv.Get());
         context->OMSetRenderTargets(0, nullptr, nullptr);
+        timing.output = LN::Since(beforeOutput);
 
-        static std::atomic<int> s_logged{ 0 };
-        if (s_logged.fetch_add(1) < 3 || o.reset) {
+        static unsigned samples = 0;
+        if (samples < 3) {
+            ++samples;
             SKSE::log::info("Phantasm NR live: frame {}x{} -> {}x{} queued in {:.2f} ms{}", offW, offH, w, h,
-                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
-                            o.reset ? " (history started)" : "");
+                            LN::Since(start), o.reset ? " (history started)" : "");
         }
         o.reset = false;
         g_lastFrameMs = now;

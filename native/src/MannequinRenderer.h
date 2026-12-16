@@ -76,6 +76,7 @@ namespace Phantasm
         // Registers the two carrier menus (Carriers.h) with the engine's UI. Once, at kDataLoaded (main.cpp);
         // a second call does nothing. Until it has run every live start is refused ("unrenderable").
         static void RegisterCarriers();
+        static void PrewarmLiveShaders();
 
         // ── Live actor viewport ─────────────────────────────────────────
         // Each API view has a state of its own in the renderer, named by Host's view id (0 is a portrait shot's): its

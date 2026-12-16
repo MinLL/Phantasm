@@ -3,8 +3,50 @@
 Phantasm follows semantic versioning from 1.0.0 ([docs/API.md](docs/API.md), Compatibility). 0.2.0, 0.3.0 and 0.4.0
 reached players inside SeverActions; 0.5.0 was never released and became 1.0.0. 1.1.0 was only ever a test build and
 became 1.2.0: `docs/API.md` and the header still give the `aim`, `zoom` and `scale` hints as added in 1.1.0 and gate
-them on `pluginVersion >= 10100`, which 1.2.0 passes. A client tells versions apart by `Interface1::pluginVersion`
-(MAJOR*10000 + MINOR*100 + PATCH).
+them on `pluginVersion >= 10100`, which 1.2.0 passes. 1.3.1 and 1.3.2 were only test builds and became 1.3.3:
+`docs/API.md` gives their rows as added in 1.3.1 and 1.3.2, gated on `10301` and `10302`, which 1.3.3 passes. A client
+tells versions apart by `Interface1::pluginVersion` (MAJOR*10000 + MINOR*100 + PATCH).
+
+## 1.3.3 - 2026-12-16
+
+For players:
+
+- Clothes and hair with HDT-SMP physics (skirts, cloaks, long coats, long hair) no longer pass through the body in
+  a picture. Phantasm cannot use the game's own cloth simulation, so it moves those pieces itself, and until now
+  nothing stopped them at the body: a skirt stayed hanging straight down through a raised or seated leg. The body is
+  now stood in for by simple shapes on the thighs, calves, hips, trunk, shoulders, neck, head and arms, and a piece
+  that would enter one is turned out of it; a skirt over a raised thigh lies on the thigh. The shapes are rough, so a
+  piece can still dip into a curve they do not cover (see `docs/DESIGN.md`, Known gaps).
+- Those pieces now hang toward the ground when the pose tips them over (bending forward, lying down), within the
+  limits their physics file gives them. Standing upright they hang as before.
+- Neural rendering starts beside Open Shaders' own neural rendering. With an NVIDIA-signed `nvngx_dlssnr.dll`,
+  Phantasm stopped with "NVIDIA's loader does not run this signed nvngx_dlssnr.dll here": NVIDIA's loader turns a
+  signed copy down once another mod has started its own copy without that loader, as Open Shaders does. Phantasm now
+  loads such a copy directly, as it already did for an unsigned one, and the log says so. `Unsigned = 0` still
+  refuses unsigned copies only, and a signed copy made for another GPU is now tried directly too (when it does not
+  start, the log names both attempts).
+- Taking a portrait or cutout no longer stalls the game. A still capture checks for ready pixels on later render
+  turns instead of waiting for the GPU's copy, and can reuse a staging texture for repeated captures. Live actor
+  views can show the original frame while a portrait uses the neural renderer or an earlier GPU frame finishes, and
+  retry by themselves, including when the pose is static. Live shaders start compiling in the background once game
+  data has loaded and a client has registered.
+- At most three captured actor shots await neural processing or delivery. Further actor requests wait before
+  capture, and item shots can run while the neural worker is busy.
+- A refused Vulkan submission no longer leaves the neural worker waiting for a signal that cannot arrive. A stalled
+  still submission times out without freeing images the GPU may still be using.
+- Update `Phantasm.dll` and `PhantasmNRInProc.dll` together: their private interface changed.
+
+For mod authors:
+
+- No public API change. A still can take a few more frames to arrive.
+- Cancelling a cutout or portrait during neural processing delivers one `cancelled` answer and discards any later
+  result. Loading another save also cancels outstanding shot deliveries.
+- The log counts busy frames by cause and breaks down slow neural processing and drawing passes. Slow draw reports
+  identify the view and form and break down CPU time by stage. Slow still readbacks report texture allocation, copy
+  submission, mapping and row transfer separately, and distinguish elapsed time until pixels are ready from CPU time
+  spent checking and copying.
+- The log's physics lines count the SMP bones kept out of the body. The rules are
+  `native/src/core/MannequinCollisionCore.h`.
 
 ## 1.3.0 - 2026-11-17
 

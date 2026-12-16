@@ -16,6 +16,7 @@ namespace Phantasm::Host
     using namespace PHANTASM_API;
 
     // The API (Api.cpp). Any thread, except RebuildActor3D (Phantasm_API.h says where it may run).
+    void OnDataLoaded();
     Result RegisterClient(const char* name, EventFn onEvent, void* user, ClientId* out);
     Result ReleaseClient(ClientId client);
     Result OpenView(ClientId client, const char* slot, std::uint32_t actorFormId, std::uint32_t width,

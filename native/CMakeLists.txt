@@ -6,7 +6,7 @@ endif()
 
 project(
     Phantasm
-    VERSION 1.3.0
+    VERSION 1.3.3
     LANGUAGES CXX
 )
 
@@ -35,6 +35,7 @@ if(PHANTASM_BUILD_TESTS)
         tests/ImageHostProbeCoreTest.cpp
         tests/ItemCollectCoreTest.cpp
         tests/LastCaptureCoreTest.cpp
+        tests/LiveNeuralCoreTest.cpp
         tests/LivePhysicsCoreTest.cpp
         tests/LiveTextureCacheCoreTest.cpp
         tests/LiveViewBudgetCoreTest.cpp
@@ -42,6 +43,7 @@ if(PHANTASM_BUILD_TESTS)
         tests/LiveViewSizingCoreTest.cpp
         tests/FreezeCoreTest.cpp
         tests/MannequinClipCoreTest.cpp
+        tests/MannequinCollisionCoreTest.cpp
         tests/MannequinPhysicsCoreTest.cpp
         tests/MannequinSpringCoreTest.cpp
         tests/MembraneCoreTest.cpp
@@ -59,6 +61,8 @@ if(PHANTASM_BUILD_TESTS)
         tests/RestPoseCoreTest.cpp
         tests/SettingsCoreTest.cpp
         tests/ShaderContractCoreTest.cpp
+        tests/StillPipelineTest.cpp
+        tests/StillReadbackTest.cpp
         tests/StillShotCoreTest.cpp
         tests/ViewRegistryCoreTest.cpp
     )
@@ -70,7 +74,7 @@ if(PHANTASM_BUILD_TESTS)
     # ShaderContractCoreTest compiles the renderer's own shader text, read from its source file.
     target_compile_definitions(PhantasmTests PRIVATE NOMINMAX
         PHANTASM_RENDERER_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/MannequinRenderer.cpp")
-    target_link_libraries(PhantasmTests PRIVATE d3dcompiler.lib)
+    target_link_libraries(PhantasmTests PRIVATE d3dcompiler.lib d3d11.lib)
     if(MSVC)
         target_compile_options(PhantasmTests PRIVATE /W4 /permissive- /Zc:preprocessor /utf-8)
         set_property(TARGET PhantasmTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

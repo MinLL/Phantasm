@@ -89,7 +89,13 @@ it yourself (a PNG file, a data URL).
 - `RequestStillHinted`: the same with still hints (`turn`, `lighting`, `pitch`, `weapons`, and since 1.1.0 `aim` and
   `zoom` for a Portrait).
 - `RequestItemStill`: an item's model on its own, with hints (`turn`, `pitch`, `worn`).
-- `CancelStill` ends a Cutout, Portrait or item still that has not answered yet.
+- `CancelStill` ends a Cutout, Portrait or item still that has not answered yet. Since 1.3.1 this includes
+  a captured image awaiting neural processing. The first delivery or cancellation task to run on the game thread
+  wins. An accepted cancellation answers once with `cancelled` if the request is still pending when the task runs.
+
+Since 1.3.2 all stills copy the requested frame and check for ready pixels on later render turns. Allow extra
+frames for delivery. With neural processing on, up to three captured Cutouts or Portraits can await processing
+or delivery. Additional actor shots wait before capture. Item shots can proceed while those slots are full.
 
 Shots run one at a time and queue (`busy` only past 32 waiting); shots of one actor or item in a row share one load,
 so ask for every angle at once. A shot that could not be taken answers `ok` false with a `reason` token.
@@ -117,6 +123,9 @@ does not answer replies `{"known":false}`.
 | The `aim` hint (actor views) and `aim` still hint (Portrait) | 1.1.0 | `pluginVersion >= 10100` (an older build ignores the hint) |
 | The `zoom` still hint (Portrait) | 1.1.0 | `pluginVersion >= 10100` (an older build ignores the hint) |
 | The `scale` hint (actor views) and a `scene` entry's scale | 1.1.0 | `pluginVersion >= 10100` (an older build ignores both) |
+| `CancelStill` covers the interval between capture and neural delivery | 1.3.1 | `pluginVersion >= 10301` |
+| Deferred still readback and bounded neural processing | 1.3.2 | `pluginVersion >= 10302` |
+| Actor views keep drawing when neural processing is busy | 1.3.3 | `pluginVersion >= 10303` |
 
 1.1.0 was a test build only: 1.2.0 is the first release with what this table gives as 1.1.0. Gate on the number shown.
 
