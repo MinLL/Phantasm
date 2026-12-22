@@ -70,6 +70,49 @@ namespace Phantasm::Tests
             Check(copy.Poll(device.Get(), context.Get(), cache, out, timing) == Result::Failed,
                   "readback: no second completion");
         };
+        // A wrapped device (ENB, ReShade, a frame-generation proxy) can hand the renderer another pointer than the one
+        // the staging texture reports: the read must not depend on the two being equal.
+        {
+            ComPtr<ID3D11Device> other;
+            const auto otherMade = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                                     D3D11_SDK_VERSION, &other, nullptr, nullptr);
+            Check(SUCCEEDED(otherMade), "readback: second WARP device");
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = 16;
+            td.Height = 8;
+            td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+            td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            std::vector<std::uint8_t> pixels(std::size_t(16) * 8 * 4, 0x5A);
+            D3D11_SUBRESOURCE_DATA initial{ pixels.data(), 16 * 4, 0 };
+            ComPtr<ID3D11Texture2D> source;
+            if (SUCCEEDED(otherMade) && SUCCEEDED(device->CreateTexture2D(&td, &initial, &source))) {
+                Cache own;
+                Copy copy;
+                DrawTimingCore::Frame timing;
+                Check(copy.Start(device.Get(), context.Get(), source.Get(), own, timing), "readback: start for the wrapper case");
+                context->Flush();
+                std::vector<std::uint8_t> out;
+                Result result;
+                const auto stop = Clock::now() + 3s;
+                do {
+                    result = copy.Poll(other.Get(), context.Get(), own, out, timing);
+                    if (result == Result::Waiting) std::this_thread::sleep_for(1ms);
+                } while (result == Result::Waiting && Clock::now() < stop);
+                Check(result == Result::Ready && out == pixels && !copy.Failure(),
+                      "readback: another device pointer does not fail the read");
+            }
+        }
+        {
+            Copy copy;
+            DrawTimingCore::Frame timing;
+            Check(!copy.Start(device.Get(), context.Get(), nullptr, cache, timing) && copy.Failure() &&
+                      copy.FailureCode() == S_OK,
+                  "readback: a refused start says why");
+            std::vector<std::uint8_t> out;
+            Check(copy.Poll(device.Get(), context.Get(), cache, out, timing) == Result::Failed && copy.Failure(),
+                  "readback: a poll with nothing pending says why");
+        }
         capture(73, 39, false, false);
         capture(73, 39, true, false);
         capture(87, 39, false, true);

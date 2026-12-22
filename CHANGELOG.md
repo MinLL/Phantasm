@@ -7,6 +7,25 @@ them on `pluginVersion >= 10100`, which 1.2.0 passes. 1.3.1 and 1.3.2 were only 
 `docs/API.md` gives their rows as added in 1.3.1 and 1.3.2, gated on `10301` and `10302`, which 1.3.3 passes. A client
 tells versions apart by `Interface1::pluginVersion` (MAJOR*10000 + MINOR*100 + PATCH).
 
+## 1.3.5 - 2026-12-21
+
+For players:
+
+- Pictures other mods ask Phantasm for (SkyrimNet's OmniSight captures, SeverActions' portraits) work again on
+  setups where every one failed since 1.3.3. The picture was drawn, but reading it back from the graphics card was
+  refused on those setups (likely a graphics wrapper such as ENB, ReShade or frame generation), and the mod got
+  `read-failed`. Phantasm now falls back to the read it made before 1.3.3, and logs why when a read fails.
+- With Mu Joint Fix installed, an animation played in a view moves the whole body again. It left most of the body in the
+  actor's own pose and bent the lower legs out of place: the node that mod puts under XPMSSE's body bone kept Phantasm
+  from finding the bones below it.
+- An item shown while one of the game's own item menus is open now turns to the side its model names for display.
+
+For mod authors:
+
+- A weapon in the `props` hint is held by its grip. It was drawn some 75 to 85 units down its own length, so the hand
+  closed on the tip or on nothing: the model was placed by its physics body, which vanilla weapons store well away
+  from the grip. A right-hand weapon goes on the `Weapon` node, a left-hand one or a shield on `SHIELD`.
+
 ## 1.3.4 - 2026-12-16
 
 For players:

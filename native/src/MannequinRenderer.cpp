@@ -10197,6 +10197,28 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     static const char* ResolveItemWorldModel(RE::TESBoundObject* bound);
     static bool        HasRenderableGeometry(RE::NiAVObject* obj);
 
+    // Takes the collision objects off a model the view owns. An update hands a node that has one to it, and a movable
+    // rigid body writes its own place and turn over the node's world: a vanilla weapon's body is stored 75 to 85 units
+    // down its length, so the weapon would be drawn that far from its grip, and an INV rotation would be lost.
+    static void DropCollision(RE::NiAVObject* obj)
+    {
+        if (!obj) return;
+        obj->collisionObject.reset();
+        if (auto* node = obj->AsNode()) {
+            for (auto& child : node->GetChildren()) DropCollision(child.get());
+        }
+    }
+
+    // The view's own copy of a model BSModelDB serves (its cache, which the game shares), without collision. The engine
+    // can fault inside Clone(): call it under RunGuarded.
+    static RE::NiPointer<RE::NiAVObject> CloneCachedModel(RE::NiAVObject* cached)
+    {
+        RE::NiPointer<RE::NiObject>   copy(cached->Clone());
+        RE::NiPointer<RE::NiAVObject> clone(netimmerse_cast<RE::NiAVObject*>(copy.get()));
+        DropCollision(clone.get());
+        return clone;
+    }
+
     // Demand-prime the models the Inventory3DManager may build its display
     // model from; returns the world model as the render fallback. Weapons
     // also prime the first-person model, which the manager may display:
@@ -12435,12 +12457,32 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     static void FinishItemShot(bool ok, MannequinRenderer::PortraitShot shot, std::string why);
     static void FinishPortrait(bool ok, MannequinRenderer::PortraitShot shot, std::string why);
 
+    // A refused or failed read-back, by its reason and D3D result: the first few of a session, so a setup where every
+    // still fails says why without filling the log.
+    static void NoteReadbackFailure(const StillReadback::Copy& copy, const DrawTimingCore::Frame& timing)
+    {
+        static std::atomic<unsigned> s_failures{ 0 };
+        if (s_failures.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+        SKSE::log::warn("Phantasm: readback failed view={} form={:08X} {}x{}: {} (0x{:08X}, no-wait read 0x{:08X})",
+                        timing.view, timing.form, timing.width, timing.height,
+                        copy.Failure() ? copy.Failure() : "unknown", static_cast<std::uint32_t>(copy.FailureCode()),
+                        static_cast<std::uint32_t>(copy.NoWaitCode()));
+    }
+
     // No redraw while a shot is being transferred. A live Figure, by contrast, still gets its normal frame.
     static StillReadback::Result PollReadback(ID3D11Device* device, ID3D11DeviceContext* context,
                                               StillReadback::Copy& copy, MannequinRenderer::PortraitShot& shot,
                                               DrawTimingCore::Frame& timing)
     {
         const auto result = copy.Poll(device, context, s_readbackCache, shot.rgba, timing);
+        if (result == StillReadback::Result::Failed) NoteReadbackFailure(copy, timing);
+        if (result == StillReadback::Result::Ready && copy.Waited()) {
+            static std::atomic<bool> s_toldWaited{ false };
+            if (!s_toldWaited.exchange(true)) {
+                SKSE::log::info("Phantasm: the graphics device refused a no-wait read (0x{:08X}); stills are read "
+                                "with a wait instead", static_cast<std::uint32_t>(copy.NoWaitCode()));
+            }
+        }
         if (result == StillReadback::Result::Ready) {
             shot.width = timing.width;
             shot.height = timing.height;
@@ -14757,10 +14799,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                                                    : " dropped"));
                     }
                     if (auto* nn = node->AsNode(); nn) {
-                        for (auto i = decltype(nn->GetChildren().size()){0};
-                             i < nn->GetChildren().size(); ++i) {
-                            walk(nn->GetChildren()[i].get());
-                        }
+                        for (auto& child : nn->GetChildren()) walk(child.get());
                     }
                 };
             walk(root);
@@ -18096,8 +18135,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             rig.of.emplace(obj, idx);
             rig.ofWorld.emplace(&obj->world, idx);
             if (auto* node = obj->AsNode()) {
+                // capacity(), not size(): size() leaves out the empty slots a detached child leaves, and a mod that puts
+                // a node between a bone and its children (Mu Joint Fix, on CME Body) has it sit after them.
                 auto& children = node->GetChildren();
-                for (auto c = children.size(); c-- > 0;) {
+                for (auto c = children.capacity(); c-- > 0;) {
                     if (children[c]) stack.emplace_back(children[c].get(), idx);
                 }
             }
@@ -20743,6 +20784,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                             face);
         }
         if (!job.copy.Start(device, context, LT().rtTex.Get(), s_readbackCache, timing)) {
+            NoteReadbackFailure(job.copy, timing);
             FinishPortrait(false, {}, "the read-back failed");
             return;
         }
@@ -20798,6 +20840,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                             job.frames, fxPending);
         }
         if (!job.copy.Start(device, context, LT().rtTex.Get(), s_readbackCache, timing)) {
+            NoteReadbackFailure(job.copy, timing);
             FinishItemShot(false, {}, "read-failed");
         }
     }
@@ -21041,8 +21084,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         }
         RE::NiPointer<RE::NiAVObject> clone;
         const bool                    ok = RunGuarded([&]() {
-            RE::NiPointer<RE::NiObject> copy(demanded->Clone());
-            clone = RE::NiPointer<RE::NiAVObject>(netimmerse_cast<RE::NiAVObject*>(copy.get()));
+            clone = CloneCachedModel(demanded.get());
             if (!clone) return;
             // The game attaches the model's root under the node keeping the root's own transform: its pieces' worlds
             // in the model's frame are what an update from no parent gives.
@@ -21436,7 +21478,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         if (!due) return;
         img.figureW = drawnW;
         img.figureH = drawnH;
-        if (!img.figureCopy.Start(device, context, LT().rtTex.Get(), s_readbackCache, timing)) AnswerFigures({});
+        if (!img.figureCopy.Start(device, context, LT().rtTex.Get(), s_readbackCache, timing)) {
+            NoteReadbackFailure(img.figureCopy, timing);
+            AnswerFigures({});
+        }
     }
 
     void MannequinRenderer::ExpireStills()
@@ -23762,10 +23807,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                 return nullptr;
             }
             RE::NiPointer<RE::NiAVObject> clone;
-            const bool cloned = RunGuarded([&]() {
-                RE::NiPointer<RE::NiObject> copy(demanded->Clone());
-                clone = RE::NiPointer<RE::NiAVObject>(netimmerse_cast<RE::NiAVObject*>(copy.get()));
-            });
+            const bool                    cloned = RunGuarded([&]() { clone = CloneCachedModel(demanded.get()); });
             if (cloned && clone) clones.push_back(std::move(clone));
         }
         if (clones.empty()) return nullptr;
@@ -23979,10 +24021,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         const bool fromModelDb = model && model.get() == primed.get();
         if (fromModelDb) {
             RE::NiPointer<RE::NiAVObject> clone;
-            const bool cloned = RunGuarded([&]() {
-                RE::NiPointer<RE::NiObject> copy(model->Clone());
-                clone = RE::NiPointer<RE::NiAVObject>(netimmerse_cast<RE::NiAVObject*>(copy.get()));
-            });
+            const bool                    cloned = RunGuarded([&]() { clone = CloneCachedModel(model.get()); });
             model = cloned ? std::move(clone) : nullptr;
             if (!model) {
                 SKSE::log::warn("ItemRenderer/live: cloning {:08X}'s cached model {} - card-only", fid,
@@ -24014,6 +24053,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         const std::string fxPath  = !fromModelDb && !wornShown && fxModel ? fxModel : "";
         ResetCollectScope();   // the item walk reads them as outside an actor collect
         const bool guarded = RunGuarded([&]() {
+            if (rescuedPath) DropCollision(model.get());   // a clone came without; the inventory manager's is the game's
             // Vanilla display orientation, then transforms + bounds. Not for a worn model: some carry the INV marker
             // too (the vanilla Adept hood and robes), which lays a body-posed piece on its back; it opens upright on
             // its wearer's front instead.
